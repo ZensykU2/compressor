@@ -1,6 +1,7 @@
 use crate::arithmetic::PROB_SCALE;
-use crate::counter::CounterTable;
-use crate::model::{HASH_MULTIPLIER, NODES};
+use crate::counter::Counter;
+use crate::hash_table::HASH_MULTIPLIER;
+use crate::model::NODES;
 
 /// A match must be at least this long before trusting it.
 const MIN_MATCH: usize = 6;
@@ -20,7 +21,7 @@ pub struct MatchModel {
     length: usize,
     node: usize,
     bit_count: u32,
-    counters: CounterTable,
+    counters: Vec<Counter>,
 }
 
 impl MatchModel {
@@ -32,7 +33,7 @@ impl MatchModel {
             length: 0,
             node: 1,
             bit_count: 0,
-            counters: CounterTable::new((MAX_LENGTH_BUCKET + 1) * 2),
+            counters: vec![Counter::NEW; (MAX_LENGTH_BUCKET + 1) * 2],
         }
     }
 
@@ -50,14 +51,14 @@ impl MatchModel {
         if self.length == 0 {
             return PROB_SCALE / 2;
         }
-        self.counters.predict(self.slot())
+        self.counters[self.slot()].predict()
     }
 
     pub fn update(&mut self, bit: bool) {
         if self.length > 0 {
             let slot = self.slot();
             let expected = self.expected_bit() == 1;
-            self.counters.update(slot, bit);
+            self.counters[slot].update(bit);
             if bit != expected {
                 self.length = 0;
             }

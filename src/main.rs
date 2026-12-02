@@ -3,11 +3,11 @@ mod arithmetic;
 mod cm;
 mod counter;
 mod entropy;
+mod hash_table;
 mod match_model;
 mod mixer;
 mod model;
 mod predictor;
-
 use std::env;
 use std::fs;
 use std::process;

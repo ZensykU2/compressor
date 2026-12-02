@@ -1,76 +1,62 @@
-use crate::counter::CounterTable;
+use crate::hash_table::{COUNTERS_PER_LINE, HashTable};
 
 pub const NODES: usize = 1 << u8::BITS;
 
-/// The history is a u64, so it holds at most 7 bytes.
+/// History and node share one u64 key. The node needs 8 bits,
+/// so the history holds at most 7 bytes.
 pub const MAX_ORDER: u32 = 7;
 
-/// The table has 2^TABLE_BITS slots. Each context gets a block of NODES slots,
-/// so there are 2^BLOCK_BITS blocks.
-const TABLE_BITS: u32 = 24;
-const BLOCK_BITS: u32 = TABLE_BITS - u8::BITS;
-
-/// Golden ratio * 2^64. Multiplying by it mixes all input bits into the top bits.
-pub const HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
-
+/// Predicts the next bit from the last `order` bytes.
 pub struct ContextModel {
-    counters: CounterTable,
+    table: HashTable,
     history: u64,      // the last `order` bytes
     history_mask: u64, // keeps only those bytes
-    block_bits: u32,   // how many bits choose the block
-    hashed: bool,      // false: history is the block number directly
-    block: usize,      // block of the current context
-    node: usize,       // position in the bit tree (1..=255)
+    node: usize,       // position in the bit tree of the whole byte (1..=255)
+    line: usize,       // where the counters for the current half byte are
+    slot: usize,       // position in the bit tree of the half byte (1..=15)
 }
 
 impl ContextModel {
     pub fn new(order: u32) -> Self {
         assert!(order <= MAX_ORDER, "order too large");
-        let context_bits = u8::BITS * order;
-        let block_bits = context_bits.min(BLOCK_BITS);
-        let size = 1 << (block_bits + u8::BITS);
-        ContextModel {
-            counters: CounterTable::new(size),
+        let mut model = ContextModel {
+            table: HashTable::new(),
             history: 0,
-            history_mask: (1 << context_bits) - 1,
-            block_bits,
-            hashed: context_bits > BLOCK_BITS,
-            block: 0,
+            history_mask: (1 << (u8::BITS * order)) - 1,
             node: 1,
-        }
+            line: 0,
+            slot: 1,
+        };
+        model.find_line();
+        model
     }
 
-    /// Which block belongs to the current history.
-    fn block_of(&self) -> usize {
-        if self.hashed {
-            // Take the TOP bits of the product: they depend on every input bit
-            (self.history.wrapping_mul(HASH_MULTIPLIER) >> (u64::BITS - self.block_bits)) as usize
-        } else {
-            self.history as usize
-        }
-    }
-
-    /// Where in the table the current context lives: [block][node]
-    fn index(&self) -> usize {
-        (self.block << u8::BITS) | self.node
+    /// Finds the line for the next half byte. The node is part of the key:
+    /// 1 = first half, 16..=31 = second half after each possible first half.
+    fn find_line(&mut self) {
+        let key = (self.history << u8::BITS) | self.node as u64;
+        self.line = self.table.find(key);
+        self.slot = 1;
     }
 
     /// Probability that the next bit is 1, in the coder's units.
     pub fn predict(&self) -> u32 {
-        self.counters.predict(self.index())
+        self.table.counter(self.line, self.slot - 1).predict()
     }
 
     /// Learn from the bit that really came, then move to the next context.
     pub fn update(&mut self, bit: bool) {
-        let i = self.index();
-        self.counters.update(i, bit);
+        self.table.counter_mut(self.line, self.slot - 1).update(bit);
 
         self.node = self.node * 2 + bit as usize;
+        self.slot = self.slot * 2 + bit as usize;
         if self.node >= NODES {
             let byte = (self.node - NODES) as u64;
             self.history = ((self.history << u8::BITS) | byte) & self.history_mask;
-            self.block = self.block_of(); // hash once per byte, not per bit
             self.node = 1;
+        }
+        if self.slot > COUNTERS_PER_LINE {
+            self.find_line(); // only twice per byte, not for every bit
         }
     }
 }
