@@ -34,7 +34,7 @@ impl Counter {
         count: 0,
     };
 
-    // How many bits this counter has seen (at most COUNT_LIMIT).
+    /// How many bits this counter has seen (at most COUNT_LIMIT).
     pub fn count(&self) -> u8 {
         self.count
     }

@@ -46,7 +46,7 @@ impl HashTable {
         }
     }
 
-    /// Finds the line that  belongs to `key`.
+    /// Finds the line that belongs to `key`.
     /// If there is none, the least used of the WAYS lines is cleared and reused.
     pub fn find(&mut self, key: u64) -> usize {
         let h = hash(key);
