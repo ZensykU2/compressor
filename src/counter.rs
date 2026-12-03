@@ -20,23 +20,39 @@ const _: () = assert!(
     "COUNT_LIMIT must fit into a u8"
 );
 
+/// A bit history keeps at most this many bits.
+const HISTORY_BITS: u32 = 7;
+
+/// A leading 1 marks where the history starts. Only the marker: nothing seen yet.
+const HISTORY_EMPTY: u8 = 1;
+
+/// Where the marker sits once the history is full.
+const HISTORY_FULL: u32 = 1 << HISTORY_BITS;
+
 /// One adaptive probability. It learns fast at first, then settles.
-/// Probability and count lie next to each other, 4 bytes in total.
+/// It also remembers the last bits it has seen. 4 bytes in total.
 #[derive(Clone, Copy)]
 pub struct Counter {
     prob: u16,
-    count: u8, // how many bits it has seen, at most COUNT_LIMIT
+    count: u8,   // how many bits it has seen, at most COUNT_LIMIT
+    history: u8, // the last bits it has seen, behind a leading 1
 }
 
 impl Counter {
     pub const NEW: Counter = Counter {
         prob: (STATE_SCALE / 2) as u16,
         count: 0,
+        history: HISTORY_EMPTY,
     };
 
     /// How many bits this counter has seen (at most COUNT_LIMIT).
     pub fn count(&self) -> u8 {
         self.count
+    }
+
+    /// The last up to HISTORY_BITS bits, e.g. 0b1_011 = first 0, then 1, then 1.
+    pub fn history(&self) -> u8 {
+        self.history
     }
 
     /// Probability that the next bit is 1, in the coder's units.
@@ -58,6 +74,15 @@ impl Counter {
         if self.count < COUNT_LIMIT {
             self.count += 1;
         }
+
+        let h = ((self.history as u32) << 1) | bit as u32;
+        // When the marker moves past HISTORY_FULL, forget the oldest bit
+        let h = if h >= HISTORY_FULL << 1 {
+            (h & (HISTORY_FULL - 1)) | HISTORY_FULL
+        } else {
+            h
+        };
+        self.history = h as u8;
     }
 }
 
@@ -85,5 +110,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn history_keeps_the_last_7_bits() {
+        let mut counter = Counter::NEW;
+        assert_eq!(counter.history(), HISTORY_EMPTY);
+        counter.update(false);
+        counter.update(true);
+        assert_eq!(counter.history(), 0b1_01);
+        for bit in [false, true, false, true, false, true, true, false] {
+            counter.update(bit);
+        }
+        // 10 bits seen: 0 1 0 1 0 1 0 1 1 0, only the last 7 are kept
+        assert_eq!(counter.history(), 0b1_1010110);
     }
 }

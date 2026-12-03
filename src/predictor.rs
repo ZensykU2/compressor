@@ -6,6 +6,9 @@ use crate::model::{ContextModel, NODES};
 /// The context models that run side by side.
 const ORDERS: [u32; 6] = [0, 1, 2, 3, 4, 6];
 
+/// Every context model gives two predictions, the match model one.
+const INPUTS: usize = ORDERS.len() * 2 + 1;
+
 /// One weight set per position in the bit tree.
 const WEIGHT_SETS: usize = NODES;
 
@@ -27,9 +30,9 @@ impl Predictor {
                 .iter()
                 .map(|&order| ContextModel::new(order))
                 .collect(),
-            probs: vec![0; ORDERS.len() + 1],
+            probs: vec![0; INPUTS],
             match_model: MatchModel::new(),
-            mixer: Mixer::new(ORDERS.len() + 1, WEIGHT_SETS),
+            mixer: Mixer::new(INPUTS, WEIGHT_SETS),
             node: 1,
             apm: Apm::new(NODES * NODES),
             last_byte: 0,
@@ -38,10 +41,11 @@ impl Predictor {
 
     /// Probability that the next bit is 1.
     pub fn predict(&mut self) -> u32 {
-        for (p, model) in self.probs.iter_mut().zip(&self.models) {
-            *p = model.predict();
+        for (i, model) in self.models.iter().enumerate() {
+            self.probs[2 * i] = model.predict();
+            self.probs[2 * i + 1] = model.predict_history();
         }
-        self.probs[ORDERS.len()] = self.match_model.predict();
+        self.probs[INPUTS - 1] = self.match_model.predict();
         let p = self.mixer.mix(&self.probs, self.node);
         let refined = self.apm.refine(p, self.last_byte * NODES + self.node);
         // Trust the correction 3/4, keep the 1/4 of the original

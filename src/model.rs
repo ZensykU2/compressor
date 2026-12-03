@@ -1,4 +1,5 @@
 use crate::hash_table::{COUNTERS_PER_LINE, HashTable};
+use crate::history_map::HistoryMap;
 
 pub const NODES: usize = 1 << u8::BITS;
 
@@ -14,6 +15,7 @@ pub struct ContextModel {
     node: usize,       // position in the bit tree of the whole byte (1..=255)
     line: usize,       // where the counters for the current half byte are
     slot: usize,       // position in the bit tree of the half byte (1..=15)
+    map: HistoryMap,   // turns the bit history of a counter into a probability
 }
 
 impl ContextModel {
@@ -26,6 +28,7 @@ impl ContextModel {
             node: 1,
             line: 0,
             slot: 1,
+            map: HistoryMap::new(),
         };
         model.find_line();
         model
@@ -44,9 +47,17 @@ impl ContextModel {
         self.table.counter(self.line, self.slot - 1).predict()
     }
 
+    /// A second opinion: what usually came.
+    pub fn predict_history(&self) -> u32 {
+        let history = self.table.counter(self.line, self.slot - 1).history();
+        self.map.predict(history)
+    }
+
     /// Learn from the bit that really came, then move to the next context.
     pub fn update(&mut self, bit: bool) {
-        self.table.counter_mut(self.line, self.slot - 1).update(bit);
+        let counter = self.table.counter_mut(self.line, self.slot - 1);
+        self.map.update(counter.history(), bit);
+        counter.update(bit);
 
         self.node = self.node * 2 + bit as usize;
         self.slot = self.slot * 2 + bit as usize;

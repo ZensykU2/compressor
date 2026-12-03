@@ -4,6 +4,7 @@ mod cm;
 mod counter;
 mod entropy;
 mod hash_table;
+mod history_map;
 mod match_model;
 mod mixer;
 mod model;
