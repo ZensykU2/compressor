@@ -67,42 +67,49 @@ const WEIGHT_ONE: i32 = 1 << WEIGHT_BITS;
 /// How fast the weights learn: bigger shift = slower.
 const MIXER_SHIFT: u32 = 12;
 
+/// The mixer has room for this many inputs. With a fixed size the compiler
+/// knows every loop length in advance: no bounds checks, fully unrolled loops.
+pub const MAX_INPUTS: usize = 8;
+
+/// One value per input. Unused places stay 0, so they change nothing.
+type Lanes = [i32; MAX_INPUTS];
+
 /// Combines the predictions of several models into one.
 /// It learns while coding which model it can trust.
 pub struct Mixer {
-    weights: Vec<i32>, // set_count rows, each row has one weight per model
-    inputs: Vec<i32>,  // stretched predictions for the current bit
-    set: usize,        // which row is used for the current bit
-    output: u32,       // last mixed probability
+    weights: Vec<Lanes>, // one row of weights per set
+    inputs: Lanes,       // stretched predictions for the current bit
+    set: usize,          // which row is used for the current bit
+    output: u32,         // last mixed probability
 }
 
 impl Mixer {
     pub fn new(input_count: usize, set_count: usize) -> Self {
+        assert!(input_count <= MAX_INPUTS, "too many inputs for the mixer");
+        // Start by trusting every model the same, in every set
+        let mut row = [0; MAX_INPUTS];
+        row[..input_count].fill(WEIGHT_ONE / input_count as i32);
         Mixer {
-            // Start by trusting every model the same, in every set
-            weights: vec![WEIGHT_ONE / input_count as i32; input_count * set_count],
-            inputs: vec![0; input_count],
+            weights: vec![row; set_count],
+            inputs: [0; MAX_INPUTS],
             set: 0,
             output: PROB_SCALE / 2,
         }
     }
 
-    /// The weights of one set.
-    fn row(&self, set: usize) -> std::ops::Range<usize> {
-        let n = self.inputs.len();
-        set * n..(set + 1) * n
-    }
-
     /// p = squash(sum of weight_i * stretch(p_i)), using the weights of `set`.
     pub fn mix(&mut self, probs: &[u32], set: usize) -> u32 {
-        debug_assert_eq!(probs.len(), self.inputs.len());
+        debug_assert!(probs.len() <= MAX_INPUTS);
         self.set = set;
-        let weights = &self.weights[self.row(set)];
-        let mut dot: i64 = 0;
-        for i in 0..probs.len() {
-            self.inputs[i] = stretch(probs[i]);
-            dot += self.inputs[i] as i64 * weights[i] as i64;
+        for (input, &p) in self.inputs.iter_mut().zip(probs) {
+            *input = stretch(p);
         }
+        let dot: i64 = self
+            .inputs
+            .iter()
+            .zip(&self.weights[set])
+            .map(|(&input, &weight)| input as i64 * weight as i64)
+            .sum();
         let x = (dot >> WEIGHT_BITS).clamp(-STRETCH_MAX as i64, STRETCH_MAX as i64) as i32;
         self.output = squash(x).clamp(PROB_MIN, PROB_MAX);
         self.output
@@ -112,8 +119,7 @@ impl Mixer {
     /// Models that pointed in the right direction get more weight.
     pub fn update(&mut self, bit: bool) {
         let error = ((bit as i32) << PROB_BITS) - self.output as i32;
-        let row = self.row(self.set);
-        for (weight, &input) in self.weights[row].iter_mut().zip(&self.inputs) {
+        for (weight, &input) in self.weights[self.set].iter_mut().zip(&self.inputs) {
             *weight += (input * error) >> MIXER_SHIFT;
         }
     }
