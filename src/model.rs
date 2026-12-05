@@ -7,24 +7,36 @@ pub const NODES: usize = 1 << u8::BITS;
 /// so the history holds at most 7 bytes.
 pub const MAX_ORDER: u32 = 7;
 
-/// Predicts the next bit from the last `order` bytes.
+/// A mask that keeps the last order bytes.
+pub const fn last_bytes(order: u32) -> u64 {
+    (1 << (u8::BITS * order)) - 1
+}
+
+/// Predicts the next bit from some of the last bytes.
 pub struct ContextModel {
     table: HashTable,
-    history: u64,      // the last `order` bytes
-    history_mask: u64, // keeps only those bytes
-    node: usize,       // position in the bit tree of the whole byte (1..=255)
-    line: usize,       // where the counters for the current half byte are
-    slot: usize,       // position in the bit tree of the half byte (1..=15)
-    map: HistoryMap,   // turns the bit history of a counter into a probability
+    history: u64,    // the last `order` bytes
+    mask: u64,       // keeps only those bytes
+    node: usize,     // position in the bit tree of the whole byte (1..=255)
+    line: usize,     // where the counters for the current half byte are
+    slot: usize,     // position in the bit tree of the half byte (1..=15)
+    map: HistoryMap, // turns the bit history of a counter into a probability
 }
 
 impl ContextModel {
+    /// Uses the last order bytes as context.
     pub fn new(order: u32) -> Self {
         assert!(order <= MAX_ORDER, "order too large");
+        Self::with_mask(last_bytes(order))
+    }
+
+    /// Uses the bytes that mask keeps, e.g. 0xFF_0000 = only the third last byte.
+    pub fn with_mask(mask: u64) -> Self {
+        assert!(mask <= last_bytes(MAX_ORDER), "mask reaches too far back");
         let mut model = ContextModel {
             table: HashTable::new(),
             history: 0,
-            history_mask: (1 << (u8::BITS * order)) - 1,
+            mask,
             node: 1,
             line: 0,
             slot: 1,
@@ -37,7 +49,7 @@ impl ContextModel {
     /// Finds the line for the next half byte. The node is part of the key:
     /// 1 = first half, 16..=31 = second half after each possible first half.
     fn find_line(&mut self) {
-        let key = (self.history << u8::BITS) | self.node as u64;
+        let key = ((self.history & self.mask) << u8::BITS) | self.node as u64;
         self.line = self.table.find(key);
         self.slot = 1;
     }
@@ -63,7 +75,7 @@ impl ContextModel {
         self.slot = self.slot * 2 + bit as usize;
         if self.node >= NODES {
             let byte = (self.node - NODES) as u64;
-            self.history = ((self.history << u8::BITS) | byte) & self.history_mask;
+            self.history = ((self.history << u8::BITS) | byte) & last_bytes(MAX_ORDER);
             self.node = 1;
         }
         if self.slot > COUNTERS_PER_LINE {
@@ -162,5 +174,27 @@ mod tests {
                 assert!((PROB_MIN..=PROB_MAX).contains(&model.predict()));
             }
         }
+    }
+
+    #[test]
+    fn sparse_context_skips_the_last_byte() {
+        let mut sparse = ContextModel::with_mask(0xFF_FF00);
+        let mut order2 = ContextModel::new(2);
+        // After "_x" and any one byte comes '1'
+        for _ in 0..1000 {
+            for &byte in b"_xy1" {
+                cost_in_bits(&mut sparse, byte);
+                cost_in_bits(&mut order2, byte);
+            }
+        }
+        for &byte in b"_xz" {
+            cost_in_bits(&mut sparse, byte);
+            cost_in_bits(&mut order2, byte);
+        }
+        let cost_sparse = cost_in_bits(&mut sparse, b'1');
+        let cost2 = cost_in_bits(&mut order2, b'1');
+        println!("'1' after \"_xz\": sparse {cost_sparse:.3} bits, order-2 {cost2:.3} bits");
+        assert!(cost_sparse < 0.1);
+        assert!(cost2 > 0.5);
     }
 }

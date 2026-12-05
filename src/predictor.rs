@@ -6,8 +6,14 @@ use crate::model::{ContextModel, NODES};
 /// The context models that run side by side.
 const ORDERS: [u32; 6] = [0, 1, 2, 3, 4, 6];
 
+/// A context with a gap: the second and third last byte, without the last one.
+const SPARSE_MASK: u64 = 0xFF_FF00;
+
+/// The orders plus the sparse model.
+const CONTEXT_MODELS: usize = ORDERS.len() + 1;
+
 /// Every context model gives two predictions, the match model one.
-const INPUTS: usize = ORDERS.len() * 2 + 1;
+const INPUTS: usize = CONTEXT_MODELS * 2 + 1;
 
 /// One weight set per position in the bit tree.
 const WEIGHT_SETS: usize = NODES;
@@ -25,11 +31,13 @@ pub struct Predictor {
 
 impl Predictor {
     pub fn new() -> Self {
+        let mut models: Vec<ContextModel> = ORDERS
+            .iter()
+            .map(|&order| ContextModel::new(order))
+            .collect();
+        models.push(ContextModel::with_mask(SPARSE_MASK));
         Predictor {
-            models: ORDERS
-                .iter()
-                .map(|&order| ContextModel::new(order))
-                .collect(),
+            models,
             probs: vec![0; INPUTS],
             match_model: MatchModel::new(),
             mixer: Mixer::new(INPUTS, WEIGHT_SETS),
