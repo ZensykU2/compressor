@@ -31,7 +31,7 @@ impl HistoryMap {
         p.clamp(PROB_MIN, PROB_MAX)
     }
 
-    /// Learns which bit really care after this history.
+    /// Learns which bit really came after this history.
     pub fn update(&mut self, history: u8, bit: bool) {
         let i = history as usize;
         let divisor = self.counts[i] + 2;
