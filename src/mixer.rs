@@ -69,7 +69,7 @@ const MIXER_SHIFT: u32 = 12;
 
 /// The mixer has room for this many inputs. With a fixed size the compiler
 /// knows every loop length in advance: no bounds checks, fully unrolled loops.
-pub const MAX_INPUTS: usize = 16;
+pub const MAX_INPUTS: usize = 24;
 
 /// One value per input. Unused places stay 0, so they change nothing.
 type Lanes = [i32; MAX_INPUTS];

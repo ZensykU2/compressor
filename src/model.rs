@@ -1,4 +1,4 @@
-use crate::hash_table::{COUNTERS_PER_LINE, HashTable};
+use crate::hash_table::{COUNTERS_PER_LINE, HASH_MULTIPLIER, HashTable};
 use crate::history_map::HistoryMap;
 
 pub const NODES: usize = 1 << u8::BITS;
@@ -7,16 +7,39 @@ pub const NODES: usize = 1 << u8::BITS;
 /// so the history holds at most 7 bytes.
 pub const MAX_ORDER: u32 = 7;
 
-/// A mask that keeps the last order bytes.
+/// A mask that keeps the last `order` bytes, e.g. 2 -> 0xFFFF.
 pub const fn last_bytes(order: u32) -> u64 {
     (1 << (u8::BITS * order)) - 1
 }
 
-/// Predicts the next bit from some of the last bytes.
+/// What a context model looks at.
+#[derive(Clone, Copy)]
+enum Context {
+    /// The last bytes that the mask keeps.
+    Bytes(u64),
+    /// The current word, as a hash. 0 outside of words.
+    Word,
+}
+
+/// Adds one byte to the hash of the current word. Letters count without case,
+/// bytes >= 128 count as letters too (for example ä in UTF-8).
+/// Every other byte ends the word.
+fn next_word_hash(word: u64, byte: u8) -> u64 {
+    let letter = byte.to_ascii_lowercase();
+    if letter.is_ascii_lowercase() || byte >= 128 {
+        // Same size as a history, so the key still fits into a u64
+        (word + letter as u64).wrapping_mul(HASH_MULTIPLIER) & last_bytes(MAX_ORDER)
+    } else {
+        0
+    }
+}
+
+/// Predicts the next bit from what came before.
 pub struct ContextModel {
     table: HashTable,
-    history: u64,    // the last `order` bytes
-    mask: u64,       // keeps only those bytes
+    context: Context,
+    history: u64,    // the last MAX_ORDER bytes
+    word: u64,       // hash of the current word
     node: usize,     // position in the bit tree of the whole byte (1..=255)
     line: usize,     // where the counters for the current half byte are
     slot: usize,     // position in the bit tree of the half byte (1..=15)
@@ -24,19 +47,29 @@ pub struct ContextModel {
 }
 
 impl ContextModel {
-    /// Uses the last order bytes as context.
+    /// Uses the last `order` bytes as context.
     pub fn new(order: u32) -> Self {
         assert!(order <= MAX_ORDER, "order too large");
-        Self::with_mask(last_bytes(order))
+        Self::with_context(Context::Bytes(last_bytes(order)))
     }
 
-    /// Uses the bytes that mask keeps, e.g. 0xFF_0000 = only the third last byte.
+    /// Uses the bytes that `mask` keeps, e.g. 0xFF_0000 = only the third last byte.
     pub fn with_mask(mask: u64) -> Self {
         assert!(mask <= last_bytes(MAX_ORDER), "mask reaches too far back");
+        Self::with_context(Context::Bytes(mask))
+    }
+
+    /// Uses the current word as context, no matter how long it is.
+    pub fn word() -> Self {
+        Self::with_context(Context::Word)
+    }
+
+    fn with_context(context: Context) -> Self {
         let mut model = ContextModel {
             table: HashTable::new(),
+            context,
             history: 0,
-            mask,
+            word: 0,
             node: 1,
             line: 0,
             slot: 1,
@@ -49,7 +82,11 @@ impl ContextModel {
     /// Finds the line for the next half byte. The node is part of the key:
     /// 1 = first half, 16..=31 = second half after each possible first half.
     fn find_line(&mut self) {
-        let key = ((self.history & self.mask) << u8::BITS) | self.node as u64;
+        let context = match self.context {
+            Context::Bytes(mask) => self.history & mask,
+            Context::Word => self.word,
+        };
+        let key = (context << u8::BITS) | self.node as u64;
         self.line = self.table.find(key);
         self.slot = 1;
     }
@@ -59,7 +96,7 @@ impl ContextModel {
         self.table.counter(self.line, self.slot - 1).predict()
     }
 
-    /// A second opinion: what usually came.
+    /// A second opinion: what usually came after the same last bits.
     pub fn predict_history(&self) -> u32 {
         let history = self.table.counter(self.line, self.slot - 1).history();
         self.map.predict(history)
@@ -74,8 +111,9 @@ impl ContextModel {
         self.node = self.node * 2 + bit as usize;
         self.slot = self.slot * 2 + bit as usize;
         if self.node >= NODES {
-            let byte = (self.node - NODES) as u64;
-            self.history = ((self.history << u8::BITS) | byte) & last_bytes(MAX_ORDER);
+            let byte = (self.node - NODES) as u8;
+            self.history = ((self.history << u8::BITS) | byte as u64) & last_bytes(MAX_ORDER);
+            self.word = next_word_hash(self.word, byte);
             self.node = 1;
         }
         if self.slot > COUNTERS_PER_LINE {
@@ -196,5 +234,19 @@ mod tests {
         println!("'1' after \"_xz\": sparse {cost_sparse:.3} bits, order-2 {cost2:.3} bits");
         assert!(cost_sparse < 0.1);
         assert!(cost2 > 0.5);
+    }
+
+    /// Hash of a whole text, byte by byte, like the model does it.
+    fn word_hash_of(text: &[u8]) -> u64 {
+        text.iter()
+            .fold(0, |word, &byte| next_word_hash(word, byte))
+    }
+
+    #[test]
+    fn word_hash_ignores_case_and_what_came_before() {
+        assert_eq!(word_hash_of(b"Hello"), word_hash_of(b"hELLO"));
+        assert_eq!(word_hash_of(b"Hello"), word_hash_of(b"say: hello"));
+        assert_ne!(word_hash_of(b"Hello"), word_hash_of(b"Hallo"));
+        assert_eq!(word_hash_of(b"Hello "), 0); // a space ends the word
     }
 }

@@ -10,7 +10,7 @@ const ORDERS: [u32; 6] = [0, 1, 2, 3, 4, 6];
 const SPARSE_MASK: u64 = 0xFF_FF00;
 
 /// The orders plus the sparse model.
-const CONTEXT_MODELS: usize = ORDERS.len() + 1;
+const CONTEXT_MODELS: usize = ORDERS.len() + 2;
 
 /// Every context model gives two predictions, the match model one.
 const INPUTS: usize = CONTEXT_MODELS * 2 + 1;
@@ -36,6 +36,7 @@ impl Predictor {
             .map(|&order| ContextModel::new(order))
             .collect();
         models.push(ContextModel::with_mask(SPARSE_MASK));
+        models.push(ContextModel::word());
         Predictor {
             models,
             probs: vec![0; INPUTS],
