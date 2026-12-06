@@ -4,3 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+
+[profile.release]
+# Optimize the whole program at once, so functions can be inlined across files
+lto = "fat"
+# Compile everything as one unit: slower build, faster program
+codegen-units = 1
+# On a panic, stop at once instead of cleaning up step by step
+panic = "abort"
