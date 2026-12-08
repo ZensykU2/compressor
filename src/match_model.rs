@@ -12,10 +12,14 @@ const MATCH_TABLE_BITS: u32 = 22;
 /// Longer matches all share the last length bucket.
 const MAX_LENGTH_BUCKET: usize = 15;
 
+/// Keeps the last MIN_MATCH bytes of a u64.
+const RECENT_MASK: u64 = (1 << (u8::BITS * MIN_MATCH as u32)) - 1;
+
 /// Finds the last time the recent bytes appeared and predicts that
 /// the same byte follows again
 pub struct MatchModel {
     history: Vec<u8>,
+    recent: u64,
     table: Vec<u32>,
     match_ptr: usize,
     length: usize,
@@ -28,6 +32,7 @@ impl MatchModel {
     pub fn new() -> Self {
         MatchModel {
             history: Vec::new(),
+            recent: 0,
             table: vec![0; 1 << MATCH_TABLE_BITS],
             match_ptr: 0,
             length: 0,
@@ -69,6 +74,7 @@ impl MatchModel {
         if self.bit_count == u8::BITS {
             let byte = (self.node - NODES) as u8;
             self.history.push(byte);
+            self.recent = ((self.recent << u8::BITS) | byte as u64) & RECENT_MASK;
             self.node = 1;
             self.bit_count = 0;
             if self.length > 0 {
@@ -81,12 +87,7 @@ impl MatchModel {
 
     /// Hash of the last MIN_MATCH bytes.
     fn hash(&self) -> usize {
-        let end = self.history.len();
-        let mut h: u64 = 0;
-        for &byte in &self.history[end - MIN_MATCH..] {
-            h = (h << u8::BITS) | byte as u64;
-        }
-        (h.wrapping_mul(HASH_MULTIPLIER) >> (u64::BITS - MATCH_TABLE_BITS)) as usize
+        (self.recent.wrapping_mul(HASH_MULTIPLIER) >> (u64::BITS - MATCH_TABLE_BITS)) as usize
     }
 
     fn find_match(&mut self) {
@@ -101,6 +102,7 @@ impl MatchModel {
                 // Check how many bytes really match, hashes could collide
                 let mut length = 0;
                 while length < candidate
+                    && length < MAX_LENGTH_BUCKET
                     && self.history[candidate - 1 - length] == self.history[end - 1 - length]
                 {
                     length += 1;

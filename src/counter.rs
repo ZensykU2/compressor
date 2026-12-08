@@ -63,12 +63,21 @@ impl Counter {
 
     /// Learns from the bit that really came.
     pub fn update(&mut self, bit: bool) {
-        let divisor = self.count as u32 + 2;
         let p = self.prob as u32;
-        let new = if bit {
-            p + (STATE_SCALE - p) / divisor
+        let new = if self.count == COUNT_LIMIT {
+            // divisor 16: a shift is cheaper than a division
+            if bit {
+                p + ((STATE_SCALE - p) >> LEARNING_RATE)
+            } else {
+                p - (p >> LEARNING_RATE)
+            }
         } else {
-            p - p / divisor
+            let divisor = self.count as u32 + 2;
+            if bit {
+                p + (STATE_SCALE - p) / divisor
+            } else {
+                p - p / divisor
+            }
         };
         self.prob = new as u16;
         if self.count < COUNT_LIMIT {

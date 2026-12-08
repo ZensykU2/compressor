@@ -91,15 +91,11 @@ impl ContextModel {
         self.slot = 1;
     }
 
-    /// Probability that the next bit is 1, in the coder's units.
-    pub fn predict(&self) -> u32 {
-        self.table.counter(self.line, self.slot - 1).predict()
-    }
-
-    /// A second opinion: what usually came after the same last bits.
-    pub fn predict_history(&self) -> u32 {
-        let history = self.table.counter(self.line, self.slot - 1).history();
-        self.map.predict(history)
+    /// Two opinions that the next bit is 1, in the coder's units: the counter itself,
+    /// and what usually came after the same last bits. Both read the same counter.
+    pub fn predict(&self) -> [u32; 2] {
+        let counter = self.table.counter(self.line, self.slot - 1);
+        [counter.predict(), self.map.predict(counter.history())]
     }
 
     /// Learn from the bit that really came, then move to the next context.
@@ -112,8 +108,13 @@ impl ContextModel {
         self.slot = self.slot * 2 + bit as usize;
         if self.node >= NODES {
             let byte = (self.node - NODES) as u8;
-            self.history = ((self.history << u8::BITS) | byte as u64) & last_bytes(MAX_ORDER);
-            self.word = next_word_hash(self.word, byte);
+            match self.context {
+                Context::Bytes(_) => {
+                    self.history =
+                        ((self.history << u8::BITS) | byte as u64) & last_bytes(MAX_ORDER)
+                }
+                Context::Word => self.word = next_word_hash(self.word, byte),
+            }
             self.node = 1;
         }
         if self.slot > COUNTERS_PER_LINE {
@@ -132,7 +133,7 @@ mod tests {
         let mut bits = 0.0;
         for i in (0..u8::BITS).rev() {
             let bit = (byte >> i) & 1 == 1;
-            let p1 = model.predict() as f64 / PROB_SCALE as f64;
+            let p1 = model.predict()[0] as f64 / PROB_SCALE as f64;
             let p = if bit { p1 } else { 1.0 - p1 };
             bits -= p.log2();
             model.update(bit);
@@ -143,7 +144,7 @@ mod tests {
     #[test]
     fn starts_at_fifty_percent() {
         for order in 0..=MAX_ORDER {
-            assert_eq!(ContextModel::new(order).predict(), PROB_SCALE / 2);
+            assert_eq!(ContextModel::new(order).predict()[0], PROB_SCALE / 2);
         }
     }
 
@@ -173,7 +174,7 @@ mod tests {
         let mut model = ContextModel::new(0);
         cost_in_bits(&mut model, 0xFF); // the first bit of a byte was a 1 once
         // One 1 seen: 50 % -> 75 %, not just 50 % -> 53 % as with a fixed rate
-        assert_eq!(model.predict(), PROB_SCALE * 3 / 4);
+        assert_eq!(model.predict()[0], PROB_SCALE * 3 / 4);
     }
 
     #[test]
@@ -204,12 +205,12 @@ mod tests {
             let mut model = ContextModel::new(order);
             for i in 0..10_000 {
                 model.update(i % 3 == 0);
-                assert!((PROB_MIN..=PROB_MAX).contains(&model.predict()));
+                assert!((PROB_MIN..=PROB_MAX).contains(&model.predict()[0]));
             }
             let mut model = ContextModel::new(order);
             for _ in 0..10_000 {
                 model.update(false);
-                assert!((PROB_MIN..=PROB_MAX).contains(&model.predict()));
+                assert!((PROB_MIN..=PROB_MAX).contains(&model.predict()[0]));
             }
         }
     }

@@ -9,7 +9,7 @@ const ORDERS: [u32; 6] = [0, 1, 2, 3, 4, 6];
 /// A context with a gap: the second and third last byte, without the last one.
 const SPARSE_MASK: u64 = 0xFF_FF00;
 
-/// The orders plus the sparse model.
+/// The orders plus the sparse and the word model
 const CONTEXT_MODELS: usize = ORDERS.len() + 2;
 
 /// Every context model gives two predictions, the match model one.
@@ -51,8 +51,9 @@ impl Predictor {
     /// Probability that the next bit is 1.
     pub fn predict(&mut self) -> u32 {
         for (i, model) in self.models.iter().enumerate() {
-            self.probs[2 * i] = model.predict();
-            self.probs[2 * i + 1] = model.predict_history();
+            let [direct, history] = model.predict();
+            self.probs[2 * i] = direct;
+            self.probs[2 * i + 1] = history;
         }
         self.probs[INPUTS - 1] = self.match_model.predict();
         let p = self.mixer.mix(&self.probs, self.node);
