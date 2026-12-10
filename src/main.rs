@@ -1,5 +1,6 @@
 mod apm;
 mod arithmetic;
+mod blocks;
 mod cm;
 mod counter;
 mod entropy;
@@ -35,21 +36,38 @@ fn main() {
             println!("Order-0 min: {:.0} bytes", min_bytes);
         }
         "compress" | "decompress" => {
-            if args.len() < 4 {
-                eprintln!("missing output file");
-                process::exit(1);
+            let (threads, files) = read_threads(&args[2..]);
+            if files.len() < 2 {
+                fail("missing output file");
             }
-            let input = fs::read(&args[2]).expect("cannot read input");
+            let input = fs::read(&files[0]).expect("cannot read input");
             let output = if args[1] == "compress" {
-                cm::encode(&input)
+                blocks::encode(&input, threads)
             } else {
-                cm::decode(&input).expect("compressed file is broken")
+                blocks::decode(&input, threads).expect("compressed file is broken")
             };
-            fs::write(&args[3], &output).expect("cannot write output");
+            fs::write(&files[1], &output).expect("cannot write output");
         }
         other => {
             eprintln!("unknown command: {other}");
             process::exit(1);
         }
     }
+}
+
+/// Reads an optional "-t N" in front of the file names. Without it: 1 thread.
+fn read_threads(args: &[String]) -> (usize, &[String]) {
+    match args {
+        [flag, number, rest @ ..] if flag == "-t" => match number.parse() {
+            Ok(threads) if threads >= 1 => (threads, rest),
+            _ => fail("-t needs a number of at least 1"),
+        },
+        _ => (1, args),
+    }
+}
+
+/// Prints the message and ends the program. Never returns, hence the `!`.
+fn fail(message: &str) -> ! {
+    eprintln!("{message}");
+    process::exit(1);
 }
