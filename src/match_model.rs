@@ -12,6 +12,9 @@ const MATCH_TABLE_BITS: u32 = 22;
 /// Longer matches all share the last length bucket.
 const MAX_LENGTH_BUCKET: usize = 15;
 
+/// Match lengths in groups on a log scale: 0 = no match
+pub const LENGTH_GROUPS: usize = 16;
+
 /// Keeps the last MIN_MATCH bytes of a u64.
 const RECENT_MASK: u64 = (1 << (u8::BITS * MIN_MATCH as u32)) - 1;
 
@@ -50,6 +53,12 @@ impl MatchModel {
 
     fn slot(&self) -> usize {
         self.length.min(MAX_LENGTH_BUCKET) * 2 + self.expected_bit()
+    }
+
+    /// Which group the current match length is in: 0 = no match, else 1 + log2(length)
+    pub fn length_group(&self) -> usize {
+        let bits = (usize::BITS - self.length.leading_zeros()) as usize;
+        bits.min(LENGTH_GROUPS - 1)
     }
 
     pub fn predict(&self) -> u32 {
@@ -170,5 +179,14 @@ mod tests {
         assert_ne!(model.predict(), PROB_SCALE / 2); // has an opinion: 'i' comes
         cost_in_bits(&mut model, b'Z'); // but 'Z' comes
         assert_eq!(model.predict(), PROB_SCALE / 2); // no match anymore
+    }
+
+    #[test]
+    fn length_groups_grow_on_a_log_scale() {
+        let mut model = MatchModel::new();
+        for (length, group) in [(0, 0), (6, 3), (8, 4), (1_000_000, LENGTH_GROUPS - 1)] {
+            model.length = length;
+            assert_eq!(model.length_group(), group, "length {length}");
+        }
     }
 }

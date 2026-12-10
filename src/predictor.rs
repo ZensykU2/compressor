@@ -1,6 +1,7 @@
 use crate::apm::Apm;
-use crate::match_model::MatchModel;
-use crate::mixer::Mixer;
+use crate::arithmetic::{PROB_MAX, PROB_MIN};
+use crate::match_model::{LENGTH_GROUPS, MatchModel};
+use crate::mixer::{Inputs, MAX_INPUTS, Mixer, squash, stretch};
 use crate::model::{ContextModel, NODES};
 
 /// The context models that run side by side.
@@ -21,10 +22,11 @@ const WEIGHT_SETS: usize = NODES;
 /// Asks every model for its prediction and lets the mixer combine them.
 pub struct Predictor {
     models: Vec<ContextModel>,
-    probs: Vec<u32>, // predictions of all models for the current bit
+    inputs: Inputs, // stretched predictions of all models for the current bit
     match_model: MatchModel,
-    mixer: Mixer,
-    node: usize, // position in the bit tree of the current byte
+    mixer: Mixer,       // chooses its weights by the position in the bit tree
+    match_mixer: Mixer, // chooses its weights by the match length
+    node: usize,        // position in the bit tree of the current byte
     apm: Apm,
     last_byte: usize,
 }
@@ -39,9 +41,10 @@ impl Predictor {
         models.push(ContextModel::word());
         Predictor {
             models,
-            probs: vec![0; INPUTS],
+            inputs: [0; MAX_INPUTS],
             match_model: MatchModel::new(),
             mixer: Mixer::new(INPUTS, WEIGHT_SETS),
+            match_mixer: Mixer::new(INPUTS, LENGTH_GROUPS),
             node: 1,
             apm: Apm::new(NODES * NODES),
             last_byte: 0,
@@ -52,11 +55,16 @@ impl Predictor {
     pub fn predict(&mut self) -> u32 {
         for (i, model) in self.models.iter().enumerate() {
             let [direct, history] = model.predict();
-            self.probs[2 * i] = direct;
-            self.probs[2 * i + 1] = history;
+            self.inputs[2 * i] = stretch(direct);
+            self.inputs[2 * i + 1] = stretch(history);
         }
-        self.probs[INPUTS - 1] = self.match_model.predict();
-        let p = self.mixer.mix(&self.probs, self.node);
+        self.inputs[INPUTS - 1] = stretch(self.match_model.predict());
+
+        let by_node = self.mixer.mix(&self.inputs, self.node);
+        let group = self.match_model.length_group();
+        let by_length = self.match_mixer.mix(&self.inputs, group);
+        // Average both mixers in the stretched domain, then turn it into a probability
+        let p = squash((by_node + by_length) / 2).clamp(PROB_MIN, PROB_MAX);
         let refined = self.apm.refine(p, self.last_byte * NODES + self.node);
         // Trust the correction 3/4, keep the 1/4 of the original
         (p + 3 * refined) / 4
@@ -65,6 +73,7 @@ impl Predictor {
     /// Everybody learns from the bit that really came.
     pub fn update(&mut self, bit: bool) {
         self.mixer.update(bit);
+        self.match_mixer.update(bit);
         self.apm.update(bit);
         for model in &mut self.models {
             model.update(bit);

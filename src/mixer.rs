@@ -71,16 +71,16 @@ const MIXER_SHIFT: u32 = 12;
 /// knows every loop length in advance: no bounds checks, fully unrolled loops.
 pub const MAX_INPUTS: usize = 17;
 
-/// One value per input. Unused places stay 0, so they change nothing.
-type Lanes = [i32; MAX_INPUTS];
+/// Stretched predictions, one per input. Unused places stay 0, so they change nothing.
+pub type Inputs = [i32; MAX_INPUTS];
 
 /// Combines the predictions of several models into one.
 /// It learns while coding which model it can trust.
 pub struct Mixer {
-    weights: Vec<Lanes>, // one row of weights per set
-    inputs: Lanes,       // stretched predictions for the current bit
-    set: usize,          // which row is used for the current bit
-    output: u32,         // last mixed probability
+    weights: Vec<Inputs>, // one row of weights per set
+    inputs: Inputs,       // the inputs of the current bit, kept for learning
+    set: usize,           // which row is used for the current bit
+    output: u32,          // last mixed probability
 }
 
 impl Mixer {
@@ -97,22 +97,20 @@ impl Mixer {
         }
     }
 
-    /// p = squash(sum of weight_i * stretch(p_i)), using the weights of `set`.
-    pub fn mix(&mut self, probs: &[u32], set: usize) -> u32 {
-        debug_assert!(probs.len() <= MAX_INPUTS);
+    /// Sum of weight_i * input_i, using the weights of `set`.
+    /// The result is stretched like the inputs: a logit.
+    pub fn mix(&mut self, inputs: &Inputs, set: usize) -> i32 {
         self.set = set;
-        for (input, &p) in self.inputs.iter_mut().zip(probs) {
-            *input = stretch(p);
-        }
+        self.inputs = *inputs;
         let dot: i64 = self
             .inputs
             .iter()
             .zip(&self.weights[set])
             .map(|(&input, &weight)| input as i64 * weight as i64)
             .sum();
-        let x = (dot >> WEIGHT_BITS).clamp(-STRETCH_MAX as i64, STRETCH_MAX as i64) as i32;
-        self.output = squash(x).clamp(PROB_MIN, PROB_MAX);
-        self.output
+        let logit = (dot >> WEIGHT_BITS).clamp(-STRETCH_MAX as i64, STRETCH_MAX as i64) as i32;
+        self.output = squash(logit).clamp(PROB_MIN, PROB_MAX);
+        logit
     }
 
     /// One step of gradient descent: weight_i += error * stretch(p_i).
@@ -128,6 +126,15 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stretches the probabilities, mixes them and returns a probability again.
+    fn mix_probs(mixer: &mut Mixer, probs: &[u32], set: usize) -> u32 {
+        let mut inputs = [0; MAX_INPUTS];
+        for (input, &p) in inputs.iter_mut().zip(probs) {
+            *input = stretch(p);
+        }
+        squash(mixer.mix(&inputs, set)).clamp(PROB_MIN, PROB_MAX)
+    }
 
     #[test]
     fn squash_points_match_formula() {
@@ -166,12 +173,12 @@ mod tests {
             } else {
                 (says_zero, says_one)
             };
-            mixer.mix(&[a, b], 0);
+            mix_probs(&mut mixer, &[a, b], 0);
             mixer.update(bit);
         }
         // Now A says 1 and B says 0. The mixer should be MORE sure than A alone:
         // it learned to believe A and to believe the opposite of B.
-        let p = mixer.mix(&[says_one, says_zero], 0);
+        let p = mix_probs(&mut mixer, &[says_one, says_zero], 0);
         println!(
             "A says 90 %, liar B says 10 % -> mixer says {:.1} %",
             p as f64 * 100.0 / PROB_SCALE as f64
@@ -195,12 +202,12 @@ mod tests {
             };
             let set = i % 2;
             let probs = if set == 0 { [truth, lie] } else { [lie, truth] };
-            mixer.mix(&probs, set);
+            mix_probs(&mut mixer, &probs, set);
             mixer.update(bit);
         }
         // A says 1, B says 0
-        let in_set0 = mixer.mix(&[says_one, says_zero], 0);
-        let in_set1 = mixer.mix(&[says_one, says_zero], 1);
+        let in_set0 = mix_probs(&mut mixer, &[says_one, says_zero], 0);
+        let in_set1 = mix_probs(&mut mixer, &[says_one, says_zero], 1);
         assert!(in_set0 > says_one, "set 0 should believe A");
         assert!(in_set1 < says_zero, "set 1 should believe B");
     }
