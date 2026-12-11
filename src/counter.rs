@@ -29,6 +29,25 @@ const HISTORY_EMPTY: u8 = 1;
 /// Where the marker sits once the history is full.
 const HISTORY_FULL: u32 = 1 << HISTORY_BITS;
 
+// Exact integer division by count + 2 for the counter and history map.
+// Rounding the reciprocal up adds less than numerator / 2^32 to the
+// quotient. For a numerator <= 2^22 this is less than 1/257, the smallest
+// possible gap to the next integer, so shifting still gives floor(n/d).
+const RECIPROCALS: [u64; 256] = {
+    let mut factors = [0; 256];
+    let mut count = 0;
+    while count < factors.len() {
+        factors[count] = (1u64 << 32).div_ceil(count as u64 + 2);
+        count += 1;
+    }
+    factors
+};
+
+pub fn learning_step(numerator: u32, count: u8) -> u32 {
+    debug_assert!(numerator <= 1 << 22);
+    ((u64::from(numerator) * RECIPROCALS[count as usize]) >> 32) as u32
+}
+
 /// One adaptive probability. It learns fast at first, then settles.
 /// It also remembers the last bits it has seen. 4 bytes in total.
 #[derive(Clone, Copy)]
@@ -64,20 +83,10 @@ impl Counter {
     /// Learns from the bit that really came.
     pub fn update(&mut self, bit: bool) {
         let p = self.prob as u32;
-        let new = if self.count == COUNT_LIMIT {
-            // divisor 16: a shift is cheaper than a division
-            if bit {
-                p + ((STATE_SCALE - p) >> LEARNING_RATE)
-            } else {
-                p - (p >> LEARNING_RATE)
-            }
+        let new = if bit {
+            p + learning_step(STATE_SCALE - p, self.count)
         } else {
-            let divisor = self.count as u32 + 2;
-            if bit {
-                p + (STATE_SCALE - p) / divisor
-            } else {
-                p - p / divisor
-            }
+            p - learning_step(p, self.count)
         };
         self.prob = new as u16;
         if self.count < COUNT_LIMIT {
@@ -98,6 +107,19 @@ impl Counter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learning_step_matches_division_at_rounding_boundaries() {
+        for count in 0..=u8::MAX {
+            let d = u32::from(count) + 2;
+            for limit in [STATE_SCALE, 1 << 22] {
+                let last = limit / d * d;
+                for n in [0, 1, d - 1, d, d + 1, last - 1, last, limit] {
+                    assert_eq!(learning_step(n, count), n / d);
+                }
+            }
+        }
+    }
 
     #[test]
     fn counter_needs_only_4_bytes() {

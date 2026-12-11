@@ -1,4 +1,5 @@
 use crate::arithmetic::{PROB_BITS, PROB_MAX, PROB_MIN};
+use crate::counter::learning_step;
 
 /// A bit history fits into a u8.
 const HISTORIES: usize = 1 << u8::BITS;
@@ -7,14 +8,13 @@ const HISTORIES: usize = 1 << u8::BITS;
 const MAP_BITS: u32 = 22;
 const MAP_SCALE: u32 = 1 << MAP_BITS;
 
-/// Learns with weight 1/(count + 2), until count reaches MAP_LIMIT.
-const MAP_LIMIT: u32 = 255;
+const _: () = assert!(MAP_BITS <= 22);
 
 /// Learns which probability belongs to each bit history.
 /// All contexts of one model share it.
 pub struct HistoryMap {
     probs: [u32; HISTORIES],
-    counts: [u32; HISTORIES],
+    counts: [u8; HISTORIES],
 }
 
 impl HistoryMap {
@@ -34,16 +34,14 @@ impl HistoryMap {
     /// Learns which bit really came after this history.
     pub fn update(&mut self, history: u8, bit: bool) {
         let i = history as usize;
-        let divisor = self.counts[i] + 2;
+        let count = self.counts[i];
         let p = self.probs[i];
         self.probs[i] = if bit {
-            p + (MAP_SCALE - p) / divisor
+            p + learning_step(MAP_SCALE - p, count)
         } else {
-            p - p / divisor
+            p - learning_step(p, count)
         };
-        if self.counts[i] < MAP_LIMIT {
-            self.counts[i] += 1;
-        }
+        self.counts[i] = count.saturating_add(1);
     }
 }
 
