@@ -1,5 +1,6 @@
 use crate::checksum::checksum;
 use crate::cm;
+use crate::options::Options;
 
 const MAGIC: &[u8; 4] = b"MLCM";
 const VERSION: u8 = 1;
@@ -35,12 +36,10 @@ fn in_parallel<T: Sync, R: Send>(
     results
 }
 
-/// Splits `data` into `threads` blocks of about the same size and compresses
-/// them at the same time. Every block learns on its own: faster, but a bit bigger.
-pub fn encode(data: &[u8], threads: usize) -> Vec<u8> {
-    assert!(threads >= 1, "need at least one thread");
-    let block_len = data.len().div_ceil(threads).max(1);
-    let blocks: Vec<&[u8]> = data.chunks(block_len).collect();
+/// Block boundaries are independent of scheduling.
+pub fn encode(data: &[u8], options: Options) -> Vec<u8> {
+    let blocks: Vec<&[u8]> = data.chunks(options.block_size).collect();
+    let threads = options.threads;
     let compressed = in_parallel(&blocks, threads, |block| cm::encode(block));
 
     let mut output = Vec::new();
@@ -128,13 +127,23 @@ fn decode_legacy(input: &[u8], threads: usize) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn encode(data: &[u8], threads: usize) -> Vec<u8> {
+        super::encode(
+            data,
+            Options {
+                threads,
+                block_size: 17,
+            },
+        )
+    }
+
     const TEXT: &[u8] = b"the quick brown fox jumps over the lazy dog, again and again";
 
     #[test]
     fn roundtrip_with_different_thread_counts() {
         for threads in 1..=3 {
             let compressed = encode(TEXT, threads);
-            // How many threads decode it does not matter
+            assert_eq!(compressed, encode(TEXT, 1));
             assert_eq!(decode(&compressed, 1).as_deref(), Some(TEXT));
             assert_eq!(decode(&compressed, 2).as_deref(), Some(TEXT));
         }
@@ -143,7 +152,6 @@ mod tests {
     #[test]
     fn tiny_and_empty_inputs() {
         assert_eq!(decode(&encode(b"", 2), 1).as_deref(), Some(&b""[..]));
-        // More threads than bytes: one block per byte
         assert_eq!(decode(&encode(b"ab", 3), 3).as_deref(), Some(&b"ab"[..]));
     }
 

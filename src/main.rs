@@ -10,6 +10,7 @@ mod history_map;
 mod match_model;
 mod mixer;
 mod model;
+mod options;
 mod predictor;
 
 use std::env;
@@ -22,8 +23,8 @@ fn main() {
     if args.len() < 3 {
         eprintln!("Usage:");
         eprintln!("  compressor entropy <file>");
-        eprintln!("  compressor compress <input> <output>");
-        eprintln!("  compressor decompress <input> <output>");
+        eprintln!("  compressor compress [-t N] [--block-size 64M] <input> <output>");
+        eprintln!("  compressor decompress [-t N] <input> <output>");
         process::exit(1);
     }
 
@@ -37,33 +38,21 @@ fn main() {
             println!("Order-0 min: {:.0} bytes", min_bytes);
         }
         "compress" | "decompress" => {
-            let (threads, files) = read_threads(&args[2..]);
-            if files.len() < 2 {
-                fail("missing output file");
-            }
-            let input = fs::read(&files[0]).expect("cannot read input");
-            let output = if args[1] == "compress" {
-                blocks::encode(&input, threads)
+            let compress = args[1] == "compress";
+            let (options, source, destination) =
+                options::Options::parse(&args[2..], compress).unwrap_or_else(|msg| fail(msg));
+            let input = fs::read(source).expect("cannot read input");
+            let output = if compress {
+                blocks::encode(&input, options)
             } else {
-                blocks::decode(&input, threads).expect("compressed file is broken")
+                blocks::decode(&input, options.threads).expect("compressed file is broken")
             };
-            fs::write(&files[1], &output).expect("cannot write output");
+            fs::write(destination, &output).expect("cannot write output");
         }
         other => {
             eprintln!("unknown command: {other}");
             process::exit(1);
         }
-    }
-}
-
-/// Reads an optional "-t N" in front of the file names. Without it: 1 thread.
-fn read_threads(args: &[String]) -> (usize, &[String]) {
-    match args {
-        [flag, number, rest @ ..] if flag == "-t" => match number.parse() {
-            Ok(threads) if threads >= 1 => (threads, rest),
-            _ => fail("-t needs a number of at least 1"),
-        },
-        _ => (1, args),
     }
 }
 
