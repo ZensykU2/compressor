@@ -160,11 +160,19 @@ impl Block {
     }
 
     fn read(&self, input: &mut impl Read, mut buffers: Buffers) -> io::Result<Buffers> {
-        prepare(&mut buffers.input, self.input_size)?;
         let output_size = match self.operation {
             Operation::Encode => self.original + cm::SLACK,
             Operation::Decode { .. } => self.original,
         };
+        // Release both obsolete allocations before reserving either new one.
+        // Compressed input and decoded output sizes can change in opposite directions.
+        if buffers.input.capacity() != self.input_size {
+            buffers.input = Vec::new();
+        }
+        if buffers.output.capacity() != output_size {
+            buffers.output = Vec::new();
+        }
+        prepare(&mut buffers.input, self.input_size)?;
         prepare(&mut buffers.output, output_size)?;
         if let Operation::Decode { prefix, .. } = self.operation {
             buffers.input.extend_from_slice(&prefix);
@@ -179,9 +187,6 @@ impl Block {
 // Never carry a large allocation into a smaller block's reservation.
 fn prepare(bytes: &mut Vec<u8>, size: usize) -> io::Result<()> {
     bytes.clear();
-    if bytes.capacity() > size {
-        *bytes = Vec::new();
-    }
     bytes.try_reserve_exact(size).map_err(io::Error::other)
 }
 
@@ -408,6 +413,33 @@ mod tests {
     fn tiny_and_empty_inputs() {
         assert_eq!(decode(&encode(b"", 2), 1).as_deref(), Some(&b""[..]));
         assert_eq!(decode(&encode(b"ab", 3), 3).as_deref(), Some(&b"ab"[..]));
+    }
+
+    #[test]
+    fn all_profiles_roundtrip_reused_buffers_and_reject_a_bad_last_block() {
+        let mut bytes = b"hello world".repeat(400);
+        bytes.extend((0..4096).map(|i| (i * 137) as u8));
+        bytes.extend_from_slice(b"end");
+        for profile in [Profile::Standard, Profile::Compact, Profile::Max] {
+            let mut archive = Vec::new();
+            let options = Options {
+                profile,
+                threads: 3,
+                block_size: 2048,
+                memory: 40 * MIB,
+            };
+            process(
+                &mut std::io::Cursor::new(&bytes),
+                &mut archive,
+                true,
+                options,
+            )
+            .unwrap();
+            assert_eq!(archive[5], profile as u8);
+            assert_eq!(decode(&archive, 2).unwrap(), bytes);
+            *archive.last_mut().unwrap() ^= 1;
+            assert!(decode(&archive, 2).is_none());
+        }
     }
 
     #[test]
