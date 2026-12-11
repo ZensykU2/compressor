@@ -15,22 +15,19 @@ const APM_BITS: u32 = 16;
 const APM_RATE: u32 = 6;
 
 /// Adaptive Probability Map.
-/// Takes a finished prediction and corrects it, seperately for every context.
+/// Takes a finished prediction and corrects it, separately for every context.
 pub struct Apm {
-    table: Vec<u32>,
+    table: Vec<u16>,
     index: usize,
 }
 
 impl Apm {
     pub fn new(contexts: usize) -> Self {
-        let mut table = Vec::with_capacity(contexts * POINTS);
-        for _ in 0..contexts {
-            for j in 0..POINTS {
-                // Start as no correction: output = input
-                let x = (j as i32 - (POINTS as i32 / 2)) * STEP as i32;
-                table.push(squash(x) << (APM_BITS - PROB_BITS));
-            }
-        }
+        let initial: [u16; POINTS] = std::array::from_fn(|j| {
+            let x = (j as i32 - (POINTS as i32 / 2)) * STEP as i32;
+            (squash(x) << (APM_BITS - PROB_BITS)) as u16
+        });
+        let table = initial.repeat(contexts);
         Apm { table, index: 0 }
     }
 
@@ -41,7 +38,7 @@ impl Apm {
         let w = x & (STEP - 1); // how far between point base and base + 1
         // The nearer point learns from the next bit
         self.index = if w < STEP / 2 { base } else { base + 1 };
-        let p = (self.table[base] * (STEP - w) + self.table[base + 1] * w)
+        let p = (u32::from(self.table[base]) * (STEP - w) + u32::from(self.table[base + 1]) * w)
             >> (STEP_BITS + APM_BITS - PROB_BITS);
         p.clamp(PROB_MIN, PROB_MAX)
     }
@@ -49,7 +46,8 @@ impl Apm {
     pub fn update(&mut self, bit: bool) {
         let t = &mut self.table[self.index];
         if bit {
-            *t += ((1 << APM_BITS) - *t) >> APM_RATE;
+            // The step rounds down to zero before the stored value can reach 65536.
+            *t += (((1u32 << APM_BITS) - u32::from(*t)) >> APM_RATE) as u16;
         } else {
             *t -= *t >> APM_RATE;
         }
