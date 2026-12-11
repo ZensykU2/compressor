@@ -1,5 +1,7 @@
-use crate::hash_table::{COUNTERS_PER_LINE, HASH_MULTIPLIER, HashTable};
+use crate::hash_table::{COUNTERS_PER_LINE, HASH_LINES, HASH_MULTIPLIER, HashTable};
 use crate::history_map::HistoryMap;
+
+const LINES_PER_BYTE_CONTEXT: usize = 17;
 
 pub const NODES: usize = 1 << u8::BITS;
 
@@ -66,7 +68,11 @@ impl ContextModel {
 
     fn with_context(context: Context) -> Self {
         let mut model = ContextModel {
-            table: HashTable::new(),
+            table: HashTable::new(match context {
+                Context::Bytes(0) => LINES_PER_BYTE_CONTEXT,
+                Context::Bytes(255) => 256 * LINES_PER_BYTE_CONTEXT,
+                _ => HASH_LINES,
+            }),
             context,
             history: 0,
             word: 0,
@@ -87,7 +93,15 @@ impl ContextModel {
             Context::Word => self.word,
         };
         let key = (context << u8::BITS) | self.node as u64;
-        self.line = self.table.find(key);
+        self.line = match self.context {
+            // One first nibble and 16 possible second nibbles per context.
+            // All these keys fit their original four-way groups without eviction.
+            Context::Bytes(0 | 255) => {
+                let nibble = if self.node == 1 { 0 } else { self.node - 15 };
+                context as usize * LINES_PER_BYTE_CONTEXT + nibble
+            }
+            _ => self.table.find(key),
+        };
         self.slot = 1;
     }
 

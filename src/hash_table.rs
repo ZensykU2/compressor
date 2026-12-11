@@ -8,6 +8,7 @@ pub const COUNTERS_PER_LINE: usize = 15;
 
 /// The table has 2^LINE_BITS lines of 64 bytes: 16 MiB.
 const LINE_BITS: u32 = 18;
+pub const HASH_LINES: usize = 1 << LINE_BITS;
 
 /// How many neighbouring lines a context may use. Must be a power of two.
 const WAYS: usize = 4;
@@ -36,13 +37,13 @@ fn hash(key: u64) -> u64 {
 }
 
 impl HashTable {
-    pub fn new() -> Self {
+    pub fn new(lines: usize) -> Self {
         let empty = Line {
             check: 0,
             counters: [Counter::NEW; COUNTERS_PER_LINE],
         };
         HashTable {
-            lines: vec![empty; 1 << LINE_BITS],
+            lines: vec![empty; lines],
         }
     }
 
@@ -92,7 +93,7 @@ mod tests {
 
     #[test]
     fn same_key_finds_the_same_line() {
-        let mut table = HashTable::new();
+        let mut table = HashTable::new(HASH_LINES);
         let line = table.find(12345);
         table.counter_mut(line, 0).update(true);
         assert_eq!(table.find(12345), line);
@@ -101,7 +102,7 @@ mod tests {
 
     #[test]
     fn the_least_used_line_is_replaced() {
-        let mut table = HashTable::new();
+        let mut table = HashTable::new(HASH_LINES);
         // Look for WAYS + 1 keys that share the same group of lines
         let group = |key: u64| (hash(key) >> (u64::BITS - LINE_BITS)) as usize / WAYS;
         let keys: Vec<u64> = (1..)
