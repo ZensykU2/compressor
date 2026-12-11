@@ -3,6 +3,7 @@ use crate::cm;
 use crate::options::{MIB, Options, Profile};
 use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 const MAGIC: &[u8; 4] = b"MLCM";
@@ -158,53 +159,109 @@ impl Block {
             .ok_or_else(invalid)
     }
 
-    fn read(&self, input: &mut impl Read) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(self.input_size)
-            .map_err(io::Error::other)?;
+    fn read(&self, input: &mut impl Read, mut buffers: Buffers) -> io::Result<Buffers> {
+        prepare(&mut buffers.input, self.input_size)?;
+        let output_size = match self.operation {
+            Operation::Encode => self.original + cm::SLACK,
+            Operation::Decode { .. } => self.original,
+        };
+        prepare(&mut buffers.output, output_size)?;
         if let Operation::Decode { prefix, .. } = self.operation {
-            bytes.extend_from_slice(&prefix);
+            buffers.input.extend_from_slice(&prefix);
         }
-        let offset = bytes.len();
-        bytes.resize(self.input_size, 0);
-        input.read_exact(&mut bytes[offset..])?;
-        Ok(bytes)
+        let offset = buffers.input.len();
+        buffers.input.resize(self.input_size, 0);
+        input.read_exact(&mut buffers.input[offset..])?;
+        Ok(buffers)
     }
 }
 
+// Never carry a large allocation into a smaller block's reservation.
+fn prepare(bytes: &mut Vec<u8>, size: usize) -> io::Result<()> {
+    bytes.clear();
+    if bytes.capacity() > size {
+        *bytes = Vec::new();
+    }
+    bytes.try_reserve_exact(size).map_err(io::Error::other)
+}
+
+#[derive(Default)]
+struct Buffers {
+    input: Vec<u8>,
+    output: Vec<u8>,
+}
+
 struct ResultBlock {
-    data: Vec<u8>,
+    buffers: Buffers,
     crc: Option<u32>,
 }
 
 impl ResultBlock {
-    fn write(self, output: &mut impl Write) -> io::Result<()> {
+    fn write(self, output: &mut impl Write) -> io::Result<Buffers> {
+        let data = &self.buffers.output;
         if let Some(crc) = self.crc {
-            output.write_all(&(self.data.len() as u64).to_le_bytes())?;
+            output.write_all(&(data.len() as u64).to_le_bytes())?;
             output.write_all(&crc.to_le_bytes())?;
         }
-        output.write_all(&self.data)
+        output.write_all(data)?;
+        Ok(self.buffers)
     }
 }
 
-fn transform(operation: Operation, bytes: &[u8], profile: Profile) -> io::Result<ResultBlock> {
-    match operation {
+fn transform(
+    operation: Operation,
+    mut buffers: Buffers,
+    profile: Profile,
+) -> io::Result<ResultBlock> {
+    let crc = match operation {
         Operation::Encode => {
-            let data = cm::encode(bytes, profile);
-            let crc = Some(checksum(&data, bytes));
-            Ok(ResultBlock { data, crc })
+            buffers.output = cm::encode(&buffers.input, profile, buffers.output);
+            Some(checksum(&buffers.output, &buffers.input))
         }
         Operation::Decode { crc, .. } => {
-            let data = cm::decode(bytes, profile).ok_or_else(invalid)?;
-            if crc.is_some_and(|expected| checksum(bytes, &data) != expected) {
+            buffers.output =
+                cm::decode(&buffers.input, profile, buffers.output).ok_or_else(invalid)?;
+            if crc.is_some_and(|expected| checksum(&buffers.input, &buffers.output) != expected) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "block checksum mismatch",
                 ));
             }
-            Ok(ResultBlock { data, crc: None })
+            None
         }
+    };
+    Ok(ResultBlock { buffers, crc })
+}
+
+struct Worker {
+    jobs: Sender<(Operation, Buffers)>,
+    results: Receiver<io::Result<ResultBlock>>,
+}
+
+fn worker_failed<T>(_: T) -> io::Error {
+    io::Error::other("worker failed")
+}
+
+impl Worker {
+    // One job per worker in flight. Dropping the sender ends the scoped loop,
+    // including when the reader or writer exits early.
+    fn start<'scope>(
+        scope: &'scope thread::Scope<'scope, '_>,
+        profile: Profile,
+    ) -> io::Result<Self> {
+        let (jobs, incoming) = mpsc::channel();
+        let (completed, results) = mpsc::channel();
+        thread::Builder::new().spawn_scoped(scope, move || {
+            for (operation, buffers) in incoming {
+                if completed
+                    .send(transform(operation, buffers, profile))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { jobs, results })
     }
 }
 
@@ -222,6 +279,8 @@ pub fn process(
         .min(thread::available_parallelism().map_or(1, usize::from));
     thread::scope(|scope| -> io::Result<()> {
         let mut pending = VecDeque::new();
+        let mut idle = Vec::new();
+        let mut recycled = Buffers::default();
         let mut available = options.memory;
         let mut next = layout.next(input, options.block_size)?;
         while next.is_some() || !pending.is_empty() {
@@ -239,18 +298,25 @@ pub fn process(
                     break;
                 }
                 available -= cost;
-                let bytes = block.read(input)?;
-                let operation = block.operation;
-                let worker = thread::Builder::new()
-                    .spawn_scoped(scope, move || transform(operation, &bytes, options.profile))?;
+                let buffers = block.read(input, std::mem::take(&mut recycled))?;
+                let worker = match idle.pop() {
+                    Some(worker) => worker,
+                    None => Worker::start(scope, options.profile)?,
+                };
+                worker
+                    .jobs
+                    .send((block.operation, buffers))
+                    .map_err(worker_failed)?;
                 pending.push_back((cost, worker));
                 next = layout.next(input, options.block_size)?;
             }
             if let Some((cost, worker)) = pending.pop_front() {
-                worker
-                    .join()
-                    .map_err(|_| io::Error::other("worker failed"))??
+                recycled = worker
+                    .results
+                    .recv()
+                    .map_err(worker_failed)??
                     .write(output)?;
+                idle.push(worker);
                 available += cost;
             }
         }

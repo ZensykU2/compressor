@@ -8,8 +8,8 @@ pub const RAW: u64 = 1 << 63;
 /// covers the last iteration, length prefix and arithmetic termination.
 pub const SLACK: usize = LENGTH_SIZE + 32 + 4;
 
-pub fn encode(data: &[u8], profile: Profile) -> Vec<u8> {
-    let mut output = Vec::with_capacity(data.len() + SLACK);
+pub fn encode(data: &[u8], profile: Profile, mut output: Vec<u8>) -> Vec<u8> {
+    debug_assert!(output.is_empty());
     output.extend_from_slice(&(data.len() as u64).to_le_bytes());
 
     let mut predictor = Predictor::new(data.len(), profile);
@@ -33,12 +33,17 @@ pub fn encode(data: &[u8], profile: Profile) -> Vec<u8> {
     encoder.finish()
 }
 
-pub fn decode(input: &[u8], profile: Profile) -> Option<Vec<u8>> {
+pub fn decode(input: &[u8], profile: Profile, mut output: Vec<u8>) -> Option<Vec<u8>> {
+    debug_assert!(output.is_empty());
     let (length, payload) = input.split_first_chunk::<LENGTH_SIZE>()?;
     let length = u64::from_le_bytes(*length);
     let original_len = usize::try_from(length & !RAW).ok()?;
     if length & RAW != 0 {
-        return (payload.len() == original_len).then(|| payload.to_vec());
+        if payload.len() != original_len {
+            return None;
+        }
+        output.extend_from_slice(payload);
+        return Some(output);
     }
     if payload.len() < 4 {
         return None;
@@ -46,7 +51,6 @@ pub fn decode(input: &[u8], profile: Profile) -> Option<Vec<u8>> {
 
     let mut predictor = Predictor::new(original_len, profile);
     let mut decoder = Decoder::new(&input[LENGTH_SIZE..]);
-    let mut output = Vec::with_capacity(original_len);
     for _ in 0..original_len {
         let mut byte = 0u8;
         for _ in 0..u8::BITS {
@@ -68,10 +72,10 @@ pub fn decode(input: &[u8], profile: Profile) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     fn encode(data: &[u8]) -> Vec<u8> {
-        super::encode(data, Profile::Standard)
+        super::encode(data, Profile::Standard, Vec::new())
     }
     fn decode(data: &[u8]) -> Option<Vec<u8>> {
-        super::decode(data, Profile::Standard)
+        super::decode(data, Profile::Standard, Vec::new())
     }
 
     fn roundtrip(data: &[u8]) -> usize {
