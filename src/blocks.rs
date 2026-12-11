@@ -1,4 +1,9 @@
+use crate::checksum::checksum;
 use crate::cm;
+
+const MAGIC: &[u8; 4] = b"MLCM";
+const VERSION: u8 = 1;
+const MODEL: u8 = 1;
 use std::thread;
 
 /// The file starts with the number of blocks as a u32.
@@ -39,20 +44,54 @@ pub fn encode(data: &[u8], threads: usize) -> Vec<u8> {
     let compressed = in_parallel(&blocks, threads, |block| cm::encode(block));
 
     let mut output = Vec::new();
-    output.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-    for block in &compressed {
+    output.extend_from_slice(MAGIC);
+    output.extend_from_slice(&[VERSION, MODEL]);
+    output.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    for (block, original) in compressed.iter().zip(blocks) {
         output.extend_from_slice(&(block.len() as u64).to_le_bytes());
-    }
-    for block in &compressed {
+        output.extend_from_slice(&checksum(block, original).to_le_bytes());
         output.extend_from_slice(block);
     }
     output
 }
 
-/// Decompresses the blocks, at most `threads` at the same time.
-/// Returns None if the file is broken.
 pub fn decode(input: &[u8], threads: usize) -> Option<Vec<u8>> {
-    assert!(threads >= 1, "need at least one thread");
+    let Some(header) = input.strip_prefix(MAGIC) else {
+        return decode_legacy(input, threads);
+    };
+    let header = header.strip_prefix(&[VERSION, MODEL])?;
+    let (length, mut rest) = header.split_first_chunk::<8>()?;
+    let mut remaining = u64::from_le_bytes(*length);
+    let mut blocks = Vec::new();
+    while remaining > 0 {
+        let (size, body) = rest.split_first_chunk::<8>()?;
+        let (crc, body) = body.split_first_chunk::<4>()?;
+        let size = usize::try_from(u64::from_le_bytes(*size)).ok()?;
+        let (block, after) = body.split_at_checked(size)?;
+        let (len, _) = block.split_first_chunk::<8>()?;
+        let len = u64::from_le_bytes(*len);
+        if len == 0 || len > u32::MAX as u64 {
+            return None;
+        }
+        remaining = remaining.checked_sub(len)?;
+        blocks.push((block, u32::from_le_bytes(*crc)));
+        rest = after;
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut output = Vec::new();
+    for result in in_parallel(&blocks, threads, |&(block, expected)| {
+        let bytes = cm::decode(block)?;
+        (checksum(block, &bytes) == expected).then_some(bytes)
+    }) {
+        output.extend(result?);
+    }
+    Some(output)
+}
+
+// Unversioned two-mixer archives from 7c77d81 have a size directory.
+fn decode_legacy(input: &[u8], threads: usize) -> Option<Vec<u8>> {
     let (count, rest) = input.split_first_chunk::<COUNT_SIZE>()?;
     let count = u32::from_le_bytes(*count) as usize;
 
@@ -106,6 +145,27 @@ mod tests {
         assert_eq!(decode(&encode(b"", 2), 1).as_deref(), Some(&b""[..]));
         // More threads than bytes: one block per byte
         assert_eq!(decode(&encode(b"ab", 3), 3).as_deref(), Some(&b"ab"[..]));
+    }
+
+    #[test]
+    fn legacy_two_block_archive() {
+        let mut archive = vec![2, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0];
+        let block = [
+            60, 0, 0, 0, 0, 0, 0, 0, 150, 148, 86, 121, 194, 81, 97, 111, 38, 148, 28, 231, 23,
+            136, 177, 107, 208, 75,
+        ];
+        archive.extend(block.repeat(2));
+        assert_eq!(decode(&archive, 1).unwrap(), b"abcabcabcXYZ".repeat(10));
+    }
+
+    #[test]
+    fn rejects_unknown_formats_and_damaged_blocks() {
+        let archive = encode(TEXT, 1);
+        for offset in [0, 4, 5, 6, 14, 22, 26, 34, archive.len() - 1] {
+            let mut bad = archive.clone();
+            bad[offset] ^= 1;
+            assert!(decode(&bad, 1).is_none(), "byte {offset}");
+        }
     }
 
     #[test]

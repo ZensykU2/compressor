@@ -20,10 +20,11 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
-    if input.len() < LENGTH_SIZE {
+    if input.len() < LENGTH_SIZE + 4 {
         return None;
     }
-    let original_len = u64::from_le_bytes(input[..LENGTH_SIZE].try_into().unwrap()) as usize;
+    let original_len =
+        usize::try_from(u64::from_le_bytes(input[..LENGTH_SIZE].try_into().ok()?)).ok()?;
 
     let mut predictor = Predictor::new();
     let mut decoder = Decoder::new(&input[LENGTH_SIZE..]);

@@ -1,6 +1,7 @@
 mod apm;
 mod arithmetic;
 mod blocks;
+mod checksum;
 mod cm;
 mod counter;
 mod entropy;
