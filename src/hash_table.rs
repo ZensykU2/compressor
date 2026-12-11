@@ -28,6 +28,8 @@ const _: () = assert!(size_of::<Line>() == 64, "a line must fill one cache line"
 /// Remembers the counters of the contexts that really appear.
 pub struct HashTable {
     lines: Vec<Line>,
+    // Sparse blocks remap whole groups. A zero entry means untouched.
+    groups: Vec<u32>,
 }
 
 /// Spreads similar keys all over the 64 bits.
@@ -37,13 +39,22 @@ fn hash(key: u64) -> u64 {
 }
 
 impl HashTable {
-    pub fn new(lines: usize) -> Self {
+    pub fn new(lines: usize, sparse: bool) -> Self {
         let empty = Line {
             check: 0,
             counters: [Counter::NEW; COUNTERS_PER_LINE],
         };
         HashTable {
-            lines: vec![empty; lines],
+            lines: if sparse {
+                Vec::new()
+            } else {
+                vec![empty; lines]
+            },
+            groups: if sparse {
+                vec![0; lines / WAYS]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -55,6 +66,21 @@ impl HashTable {
         let first = (h >> (u64::BITS - LINE_BITS)) as usize;
         let check = (h >> (u64::BITS - LINE_BITS - u16::BITS)) as u16;
 
+        let first = if self.groups.is_empty() {
+            first
+        } else {
+            let group = &mut self.groups[first / WAYS];
+            if *group == 0 {
+                *group = self.lines.len() as u32 + 1;
+                self.lines.extend_from_slice(
+                    &[Line {
+                        check: 0,
+                        counters: [Counter::NEW; COUNTERS_PER_LINE],
+                    }; WAYS],
+                );
+            }
+            (*group as usize - 1) + first % WAYS
+        };
         let mut weakest = first;
         for way in 0..WAYS {
             let i = first ^ way;
@@ -92,8 +118,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sparse_groups_keep_the_same_hits_and_evictions() {
+        let mut dense = HashTable::new(HASH_LINES, false);
+        let mut sparse = HashTable::new(HASH_LINES, true);
+        for key in (0..300_000).chain(0..300_000).chain(0..10_000) {
+            let a = dense.find(key);
+            let b = sparse.find(key);
+            assert_eq!(dense.usage(a), sparse.usage(b));
+            dense.counter_mut(a, 0).update(true);
+            sparse.counter_mut(b, 0).update(true);
+        }
+    }
+
+    #[test]
     fn same_key_finds_the_same_line() {
-        let mut table = HashTable::new(HASH_LINES);
+        let mut table = HashTable::new(HASH_LINES, false);
         let line = table.find(12345);
         table.counter_mut(line, 0).update(true);
         assert_eq!(table.find(12345), line);
@@ -102,7 +141,7 @@ mod tests {
 
     #[test]
     fn the_least_used_line_is_replaced() {
-        let mut table = HashTable::new(HASH_LINES);
+        let mut table = HashTable::new(HASH_LINES, false);
         // Look for WAYS + 1 keys that share the same group of lines
         let group = |key: u64| (hash(key) >> (u64::BITS - LINE_BITS)) as usize / WAYS;
         let keys: Vec<u64> = (1..)

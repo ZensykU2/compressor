@@ -7,7 +7,7 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(&(data.len() as u64).to_le_bytes());
 
-    let mut predictor = Predictor::new();
+    let mut predictor = Predictor::new(data.len());
     let mut encoder = Encoder::new(output);
     for &byte in data {
         for i in (0..u8::BITS).rev() {
@@ -26,7 +26,7 @@ pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
     let original_len =
         usize::try_from(u64::from_le_bytes(input[..LENGTH_SIZE].try_into().ok()?)).ok()?;
 
-    let mut predictor = Predictor::new();
+    let mut predictor = Predictor::new(original_len);
     let mut decoder = Decoder::new(&input[LENGTH_SIZE..]);
     let mut output = Vec::new();
     for _ in 0..original_len {

@@ -50,29 +50,32 @@ pub struct ContextModel {
 
 impl ContextModel {
     /// Uses the last `order` bytes as context.
-    pub fn new(order: u32) -> Self {
+    pub fn new(order: u32, sparse: bool) -> Self {
         assert!(order <= MAX_ORDER, "order too large");
-        Self::with_context(Context::Bytes(last_bytes(order)))
+        Self::with_context(Context::Bytes(last_bytes(order)), sparse)
     }
 
     /// Uses the bytes that `mask` keeps, e.g. 0xFF_0000 = only the third last byte.
-    pub fn with_mask(mask: u64) -> Self {
+    pub fn with_mask(mask: u64, sparse: bool) -> Self {
         assert!(mask <= last_bytes(MAX_ORDER), "mask reaches too far back");
-        Self::with_context(Context::Bytes(mask))
+        Self::with_context(Context::Bytes(mask), sparse)
     }
 
     /// Uses the current word as context, no matter how long it is.
-    pub fn word() -> Self {
-        Self::with_context(Context::Word)
+    pub fn word(sparse: bool) -> Self {
+        Self::with_context(Context::Word, sparse)
     }
 
-    fn with_context(context: Context) -> Self {
+    fn with_context(context: Context, sparse: bool) -> Self {
         let mut model = ContextModel {
-            table: HashTable::new(match context {
-                Context::Bytes(0) => LINES_PER_BYTE_CONTEXT,
-                Context::Bytes(255) => 256 * LINES_PER_BYTE_CONTEXT,
-                _ => HASH_LINES,
-            }),
+            table: HashTable::new(
+                match context {
+                    Context::Bytes(0) => LINES_PER_BYTE_CONTEXT,
+                    Context::Bytes(255) => 256 * LINES_PER_BYTE_CONTEXT,
+                    _ => HASH_LINES,
+                },
+                sparse && !matches!(context, Context::Bytes(0 | 255)),
+            ),
             context,
             history: 0,
             word: 0,
@@ -158,14 +161,14 @@ mod tests {
     #[test]
     fn starts_at_fifty_percent() {
         for order in 0..=MAX_ORDER {
-            assert_eq!(ContextModel::new(order).predict()[0], PROB_SCALE / 2);
+            assert_eq!(ContextModel::new(order, true).predict()[0], PROB_SCALE / 2);
         }
     }
 
     #[test]
     fn order1_learns_what_follows_what() {
-        let mut order0 = ContextModel::new(0);
-        let mut order1 = ContextModel::new(1);
+        let mut order0 = ContextModel::new(0, true);
+        let mut order1 = ContextModel::new(1, true);
         // Train both on "abababab..."
         for _ in 0..1000 {
             for &byte in b"ab" {
@@ -185,7 +188,7 @@ mod tests {
 
     #[test]
     fn first_observation_counts_a_lot() {
-        let mut model = ContextModel::new(0);
+        let mut model = ContextModel::new(0, true);
         cost_in_bits(&mut model, 0xFF); // the first bit of a byte was a 1 once
         // One 1 seen: 50 % -> 75 %, not just 50 % -> 53 % as with a fixed rate
         assert_eq!(model.predict()[0], PROB_SCALE * 3 / 4);
@@ -193,8 +196,8 @@ mod tests {
 
     #[test]
     fn order3_sees_further_back() {
-        let mut order2 = ContextModel::new(2);
-        let mut order3 = ContextModel::new(3);
+        let mut order2 = ContextModel::new(2, true);
+        let mut order3 = ContextModel::new(3, true);
         // After "ab" comes '1' or '2'. Only the byte BEFORE "ab" tells which one.
         for _ in 0..1000 {
             for &byte in b"xab1yab2" {
@@ -216,12 +219,12 @@ mod tests {
     #[test]
     fn prediction_stays_in_valid_range() {
         for order in 0..=MAX_ORDER {
-            let mut model = ContextModel::new(order);
+            let mut model = ContextModel::new(order, true);
             for i in 0..10_000 {
                 model.update(i % 3 == 0);
                 assert!((PROB_MIN..=PROB_MAX).contains(&model.predict()[0]));
             }
-            let mut model = ContextModel::new(order);
+            let mut model = ContextModel::new(order, true);
             for _ in 0..10_000 {
                 model.update(false);
                 assert!((PROB_MIN..=PROB_MAX).contains(&model.predict()[0]));
@@ -231,8 +234,8 @@ mod tests {
 
     #[test]
     fn sparse_context_skips_the_last_byte() {
-        let mut sparse = ContextModel::with_mask(0xFF_FF00);
-        let mut order2 = ContextModel::new(2);
+        let mut sparse = ContextModel::with_mask(0xFF_FF00, true);
+        let mut order2 = ContextModel::new(2, true);
         // After "_x" and any one byte comes '1'
         for _ in 0..1000 {
             for &byte in b"_xy1" {

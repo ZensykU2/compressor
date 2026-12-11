@@ -32,21 +32,23 @@ pub struct Predictor {
 }
 
 impl Predictor {
-    pub fn new() -> Self {
+    pub fn new(block_len: usize) -> Self {
+        // Only the backing store changes. Hash keys and eviction order are format invariants.
+        let sparse = block_len <= 32 * 1024;
         let mut models: Vec<ContextModel> = ORDERS
             .iter()
-            .map(|&order| ContextModel::new(order))
+            .map(|&order| ContextModel::new(order, sparse))
             .collect();
-        models.push(ContextModel::with_mask(SPARSE_MASK));
-        models.push(ContextModel::word());
+        models.push(ContextModel::with_mask(SPARSE_MASK, sparse));
+        models.push(ContextModel::word(sparse));
         Predictor {
             models,
             inputs: [0; MAX_INPUTS],
-            match_model: MatchModel::new(),
+            match_model: MatchModel::new(sparse),
             mixer: Mixer::new(INPUTS, WEIGHT_SETS),
             match_mixer: Mixer::new(INPUTS, LENGTH_GROUPS),
             node: 1,
-            apm: Apm::new(NODES * NODES),
+            apm: Apm::new(NODES * NODES, sparse),
             last_byte: 0,
         }
     }

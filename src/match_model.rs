@@ -2,6 +2,7 @@ use crate::arithmetic::PROB_SCALE;
 use crate::counter::Counter;
 use crate::hash_table::HASH_MULTIPLIER;
 use crate::model::NODES;
+use std::collections::HashMap;
 
 /// A match must be at least this long before trusting it.
 const MIN_MATCH: usize = 6;
@@ -24,6 +25,7 @@ pub struct MatchModel {
     history: Vec<u8>,
     recent: u64,
     table: Vec<u32>,
+    sparse_positions: HashMap<usize, u32>,
     match_ptr: usize,
     length: usize,
     node: usize,
@@ -32,11 +34,16 @@ pub struct MatchModel {
 }
 
 impl MatchModel {
-    pub fn new() -> Self {
+    pub fn new(sparse: bool) -> Self {
         MatchModel {
             history: Vec::new(),
             recent: 0,
-            table: vec![0; 1 << MATCH_TABLE_BITS],
+            table: if sparse {
+                Vec::new()
+            } else {
+                vec![0; 1 << MATCH_TABLE_BITS]
+            },
+            sparse_positions: HashMap::new(),
             match_ptr: 0,
             length: 0,
             node: 1,
@@ -105,8 +112,12 @@ impl MatchModel {
             return;
         }
         let h = self.hash();
+        let candidate = if self.table.is_empty() {
+            self.sparse_positions.insert(h, end as u32).unwrap_or(0)
+        } else {
+            std::mem::replace(&mut self.table[h], end as u32)
+        } as usize;
         if self.length == 0 {
-            let candidate = self.table[h] as usize;
             if candidate > 0 {
                 // Check how many bytes really match, hashes could collide
                 let mut length = 0;
@@ -122,7 +133,6 @@ impl MatchModel {
                 }
             }
         }
-        self.table[h] = end as u32;
     }
 }
 
@@ -145,12 +155,12 @@ mod tests {
 
     #[test]
     fn no_opinion_at_the_start() {
-        assert_eq!(MatchModel::new().predict(), PROB_SCALE / 2);
+        assert_eq!(MatchModel::new(true).predict(), PROB_SCALE / 2);
     }
 
     #[test]
     fn repeated_text_gets_cheap() {
-        let mut model = MatchModel::new();
+        let mut model = MatchModel::new(true);
         let text = b"Context mixing predicts every single bit. The match model finds long repeats.";
         let first: f64 = text
             .iter()
@@ -166,7 +176,7 @@ mod tests {
 
     #[test]
     fn a_wrong_byte_ends_the_match() {
-        let mut model = MatchModel::new();
+        let mut model = MatchModel::new(true);
         // Repeat a few times, so the counters learn that matches are reliable
         for _ in 0..5 {
             for &byte in b"abcdefghij" {
@@ -183,7 +193,7 @@ mod tests {
 
     #[test]
     fn length_groups_grow_on_a_log_scale() {
-        let mut model = MatchModel::new();
+        let mut model = MatchModel::new(true);
         for (length, group) in [(0, 0), (6, 3), (8, 4), (1_000_000, LENGTH_GROUPS - 1)] {
             model.length = length;
             assert_eq!(model.length_group(), group, "length {length}");
