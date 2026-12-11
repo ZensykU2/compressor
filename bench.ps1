@@ -3,7 +3,7 @@ param(
     [ValidateSet("compact", "standard", "max")]
     [string]$ProfileName = "standard",
     [ValidateRange(1, 65536)][int]$Threads = 1,
-    [string]$BlockSize = "64M",
+    [string]$BlockSize,
     [string]$Memory = "512M",
     [ValidateRange(1, 1000)][int]$Runs = 1,
     [switch]$Native,
@@ -12,6 +12,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if (!$BlockSize) {
+    $BlockSize = if ($ProfileName -eq "compact") { "8M" } else { "64M" }
+}
 $build = @("rustc", "--release", "--locked", "--quiet")
 if ($Prefetch) { $build += @("--features", "prefetch") }
 # LLVM vectorizes the two mixer loops using the local CPU instruction set.
