@@ -36,6 +36,7 @@ impl Profile {
 pub struct Options {
     pub profile: Profile,
     pub threads: usize,
+    pub memory: usize,
     pub block_size: usize,
 }
 
@@ -44,6 +45,7 @@ impl Default for Options {
         Self {
             profile: Profile::Standard,
             threads: 1,
+            memory: 512 * MIB,
             block_size: 64 * MIB,
         }
     }
@@ -75,6 +77,9 @@ impl Options {
                         .ok()
                         .filter(|&n| n > 0)
                         .ok_or("expected -t N with N >= 1")?
+                }
+                "--memory" => {
+                    options.memory = size(value).ok_or("expected a memory budget such as 512M")?
                 }
                 "--profile" if compress => {
                     options.profile = match value.as_str() {

@@ -46,7 +46,7 @@ pub fn decode(input: &[u8], profile: Profile) -> Option<Vec<u8>> {
 
     let mut predictor = Predictor::new(original_len, profile);
     let mut decoder = Decoder::new(&input[LENGTH_SIZE..]);
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(original_len);
     for _ in 0..original_len {
         let mut byte = 0u8;
         for _ in 0..u8::BITS {

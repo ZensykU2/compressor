@@ -15,6 +15,8 @@ mod predictor;
 
 use std::env;
 use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
 use std::process;
 
 fn main() {
@@ -24,9 +26,9 @@ fn main() {
         eprintln!("Usage:");
         eprintln!("  compressor entropy <file>");
         eprintln!(
-            "  compressor compress [-t N] [--block-size 64M] [--profile standard|compact|max] <input> <output>"
+            "  compressor compress [-t N] [--memory 512M] [--block-size 64M] [--profile standard|compact|max] <input> <output>"
         );
-        eprintln!("  compressor decompress [-t N] <input> <output>");
+        eprintln!("  compressor decompress [-t N] [--memory 512M] <input> <output>");
         process::exit(1);
     }
 
@@ -43,19 +45,37 @@ fn main() {
             let compress = args[1] == "compress";
             let (options, source, destination) =
                 options::Options::parse(&args[2..], compress).unwrap_or_else(|msg| fail(msg));
-            let input = fs::read(source).expect("cannot read input");
-            let output = if compress {
-                blocks::encode(&input, options)
-            } else {
-                blocks::decode(&input, options.threads).expect("compressed file is broken")
-            };
-            fs::write(destination, &output).expect("cannot write output");
+            if let Err(error) = process_file(source, Path::new(destination), compress, options) {
+                fail(&error.to_string());
+            }
         }
         other => {
             eprintln!("unknown command: {other}");
             process::exit(1);
         }
     }
+}
+
+/// Publish only a complete archive or a fully verified decode. Keep the
+/// temporary file beside the destination so the final rename stays local.
+fn process_file(
+    source: &str,
+    destination: &Path,
+    compress: bool,
+    options: options::Options,
+) -> io::Result<()> {
+    let mut input = fs::File::open(source)?;
+    let temporary = destination.with_file_name(format!(".mlcm-{}.tmp", process::id()));
+    let mut output = fs::File::create_new(&temporary)?;
+    let result =
+        blocks::process(&mut input, &mut output, compress, options).and_then(|()| output.flush());
+    drop(output);
+    drop(input);
+    let result = result.and_then(|()| fs::rename(&temporary, destination));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// Prints the message and ends the program. Never returns, hence the `!`.

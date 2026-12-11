@@ -1,132 +1,264 @@
 use crate::checksum::checksum;
 use crate::cm;
-use crate::options::{Options, Profile};
+use crate::options::{MIB, Options, Profile};
+use std::collections::VecDeque;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::thread;
 
 const MAGIC: &[u8; 4] = b"MLCM";
 const VERSION: u8 = 1;
-use std::thread;
 
-/// The file starts with the number of blocks as a u32.
-const COUNT_SIZE: usize = size_of::<u32>();
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid or damaged archive")
+}
 
-/// Then comes the compressed size of every block as a u64, then the blocks.
-const SIZE_SIZE: usize = size_of::<u64>();
+fn read_array<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
 
-/// Runs `work` on every item, at most `threads` at the same time.
-/// The results come back in the same order as the items.
-fn in_parallel<T: Sync, R: Send>(
-    items: &[T],
-    threads: usize,
-    work: impl Fn(&T) -> R + Sync,
-) -> Vec<R> {
-    let work = &work;
-    let mut results = Vec::with_capacity(items.len());
-    for batch in items.chunks(threads) {
-        thread::scope(|scope| {
-            let workers: Vec<_> = batch
-                .iter()
-                .map(|item| scope.spawn(move || work(item)))
-                .collect();
-            for worker in workers {
-                results.push(worker.join().expect("a worker thread failed"));
+enum Layout {
+    Source { remaining: u64 },
+    Archive { remaining: u64 },
+    Legacy { directory: u64, end: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Encode,
+    Decode { prefix: [u8; 8], crc: Option<u32> },
+}
+
+struct Block {
+    original: usize,
+    input_size: usize,
+    operation: Operation,
+}
+
+impl Layout {
+    fn open(
+        input: &mut (impl Read + Seek),
+        output: &mut impl Write,
+        compress: bool,
+        options: &mut Options,
+    ) -> io::Result<Self> {
+        let size = input.seek(SeekFrom::End(0))?;
+        input.rewind()?;
+        if compress {
+            output.write_all(MAGIC)?;
+            output.write_all(&[VERSION, options.profile as u8])?;
+            output.write_all(&size.to_le_bytes())?;
+            return Ok(Self::Source { remaining: size });
+        }
+        let magic = read_array(input)?;
+        if &magic == MAGIC {
+            let [version, id] = read_array(input)?;
+            if version != VERSION {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported MLCM version",
+                ));
             }
-        });
+            options.profile = Profile::from_id(id).ok_or_else(invalid)?;
+            let remaining = u64::from_le_bytes(read_array(input)?);
+            Ok(Self::Archive { remaining })
+        } else {
+            // 7c77d81: a u32 count followed by a directory of u64 sizes.
+            // Seek to each entry so even a large directory uses constant RAM.
+            options.profile = Profile::Standard;
+            let end = 4 + u64::from(u32::from_le_bytes(magic)) * 8;
+            if end > size {
+                return Err(invalid());
+            }
+            input.seek(SeekFrom::Start(end))?;
+            Ok(Self::Legacy { directory: 4, end })
+        }
     }
-    results
+
+    fn next(
+        &mut self,
+        input: &mut (impl Read + Seek),
+        block_size: usize,
+    ) -> io::Result<Option<Block>> {
+        let (packed, crc) = match self {
+            Self::Source { remaining } => {
+                let len = (*remaining).min(block_size as u64);
+                *remaining -= len;
+                return Ok((len != 0).then_some(Block {
+                    original: len as usize,
+                    input_size: len as usize,
+                    operation: Operation::Encode,
+                }));
+            }
+            Self::Archive { remaining } => {
+                if *remaining == 0 {
+                    return Ok(None);
+                }
+                (
+                    u64::from_le_bytes(read_array(input)?),
+                    Some(u32::from_le_bytes(read_array(input)?)),
+                )
+            }
+            Self::Legacy { directory, end } => {
+                if directory == end {
+                    return Ok(None);
+                }
+                let position = input.stream_position()?;
+                input.seek(SeekFrom::Start(*directory))?;
+                let size = u64::from_le_bytes(read_array(input)?);
+                *directory += 8;
+                input.seek(SeekFrom::Start(position))?;
+                (size, None)
+            }
+        };
+        let prefix = read_array(input)?;
+        let length = u64::from_le_bytes(prefix);
+        let raw = length & cm::RAW != 0;
+        let original = length & !cm::RAW;
+        if original == 0
+            || original > u32::MAX as u64
+            || packed < 8
+            || (raw && (crc.is_none() || packed != original + 8))
+            || (!raw && (packed < 12 || packed > 32 * original + 12))
+        {
+            return Err(invalid());
+        }
+        if let Self::Archive { remaining } = self {
+            *remaining = remaining.checked_sub(original).ok_or_else(invalid)?;
+        }
+        Ok(Some(Block {
+            original: original as usize,
+            input_size: usize::try_from(packed).map_err(|_| invalid())?,
+            operation: Operation::Decode { prefix, crc },
+        }))
+    }
 }
 
-/// Block boundaries are independent of scheduling.
-pub fn encode(data: &[u8], options: Options) -> Vec<u8> {
-    let blocks: Vec<&[u8]> = data.chunks(options.block_size).collect();
-    let threads = options.threads;
-    let compressed = in_parallel(&blocks, threads, |block| cm::encode(block, options.profile));
-
-    let mut output = Vec::new();
-    output.extend_from_slice(MAGIC);
-    output.extend_from_slice(&[VERSION, options.profile as u8]);
-    output.extend_from_slice(&(data.len() as u64).to_le_bytes());
-    for (block, original) in compressed.iter().zip(blocks) {
-        output.extend_from_slice(&(block.len() as u64).to_le_bytes());
-        output.extend_from_slice(&checksum(block, original).to_le_bytes());
-        output.extend_from_slice(block);
+impl Block {
+    fn memory(&self, profile: Profile) -> io::Result<usize> {
+        let mut tables = 6 * (64usize << profile.line_bits()) + (4usize << profile.match_bits());
+        if self.original <= 32 * 1024 {
+            // At most two group lookups per byte plus the first line. Include
+            // geometric growth, one reallocating table, group maps and match keys.
+            let groups = (2 * self.original + 1)
+                .next_power_of_two()
+                .min(1 << (profile.line_bits() - 2));
+            tables = 7 * groups * 256 + (6usize << profile.line_bits()) + 2 * MIB;
+        }
+        if let Operation::Decode { prefix, .. } = self.operation
+            && u64::from_le_bytes(prefix) & cm::RAW != 0
+        {
+            tables = 0;
+        }
+        // APM, direct contexts, mixer, worker stack and allocation headroom.
+        (tables + 10 * MIB + cm::SLACK)
+            .checked_add(self.original)
+            .and_then(|n| n.checked_add(self.input_size))
+            .ok_or_else(invalid)
     }
-    output
+
+    fn read(&self, input: &mut impl Read) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(self.input_size)
+            .map_err(io::Error::other)?;
+        if let Operation::Decode { prefix, .. } = self.operation {
+            bytes.extend_from_slice(&prefix);
+        }
+        let offset = bytes.len();
+        bytes.resize(self.input_size, 0);
+        input.read_exact(&mut bytes[offset..])?;
+        Ok(bytes)
+    }
 }
 
-pub fn decode(input: &[u8], threads: usize) -> Option<Vec<u8>> {
-    let Some(header) = input.strip_prefix(MAGIC) else {
-        return decode_legacy(input, threads);
-    };
-    let (id, header) = header.strip_prefix(&[VERSION])?.split_first()?;
-    let profile = Profile::from_id(*id)?;
-    let (length, mut rest) = header.split_first_chunk::<8>()?;
-    let mut remaining = u64::from_le_bytes(*length);
-    let mut blocks = Vec::new();
-    while remaining > 0 {
-        let (size, body) = rest.split_first_chunk::<8>()?;
-        let (crc, body) = body.split_first_chunk::<4>()?;
-        let size = usize::try_from(u64::from_le_bytes(*size)).ok()?;
-        let (block, after) = body.split_at_checked(size)?;
-        let (len, _) = block.split_first_chunk::<8>()?;
-        let len = u64::from_le_bytes(*len) & !cm::RAW;
-        if len == 0 || len > u32::MAX as u64 {
-            return None;
-        }
-        remaining = remaining.checked_sub(len)?;
-        blocks.push((block, u32::from_le_bytes(*crc)));
-        rest = after;
-    }
-    if !rest.is_empty() {
-        return None;
-    }
-    let mut output = Vec::new();
-    for result in in_parallel(&blocks, threads, |&(block, expected)| {
-        let bytes = cm::decode(block, profile)?;
-        (checksum(block, &bytes) == expected).then_some(bytes)
-    }) {
-        output.extend(result?);
-    }
-    Some(output)
+struct ResultBlock {
+    data: Vec<u8>,
+    crc: Option<u32>,
 }
 
-// Unversioned two-mixer archives from 7c77d81 have a size directory.
-fn decode_legacy(input: &[u8], threads: usize) -> Option<Vec<u8>> {
-    let (count, rest) = input.split_first_chunk::<COUNT_SIZE>()?;
-    let count = u32::from_le_bytes(*count) as usize;
-
-    // The table of sizes must fit into the file, before we trust it
-    let table_len = count.checked_mul(SIZE_SIZE)?;
-    if rest.len() < table_len {
-        return None;
-    }
-    let (table, mut body) = rest.split_at(table_len);
-    let (sizes, _) = table.as_chunks::<SIZE_SIZE>();
-
-    let mut blocks = Vec::with_capacity(count);
-    for size in sizes {
-        let size = usize::try_from(u64::from_le_bytes(*size)).ok()?;
-        if body.len() < size {
-            return None;
+impl ResultBlock {
+    fn write(self, output: &mut impl Write) -> io::Result<()> {
+        if let Some(crc) = self.crc {
+            output.write_all(&(self.data.len() as u64).to_le_bytes())?;
+            output.write_all(&crc.to_le_bytes())?;
         }
-        let (block, after) = body.split_at(size);
-        let (length, _) = block.split_first_chunk::<8>()?;
-        if u64::from_le_bytes(*length) > u32::MAX as u64 {
-            return None;
-        }
-        blocks.push(block);
-        body = after;
+        output.write_all(&self.data)
     }
-    if !body.is_empty() {
-        return None; // more bytes than the table says
-    }
+}
 
-    let mut output = Vec::new();
-    for block in in_parallel(&blocks, threads, |block| {
-        cm::decode(block, Profile::Standard)
-    }) {
-        output.extend(block?);
+fn transform(operation: Operation, bytes: &[u8], profile: Profile) -> io::Result<ResultBlock> {
+    match operation {
+        Operation::Encode => {
+            let data = cm::encode(bytes, profile);
+            let crc = Some(checksum(&data, bytes));
+            Ok(ResultBlock { data, crc })
+        }
+        Operation::Decode { crc, .. } => {
+            let data = cm::decode(bytes, profile).ok_or_else(invalid)?;
+            if crc.is_some_and(|expected| checksum(bytes, &data) != expected) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "block checksum mismatch",
+                ));
+            }
+            Ok(ResultBlock { data, crc: None })
+        }
     }
-    Some(output)
+}
+
+/// Only admit a block after reserving space for its predictor and both buffers.
+/// Keep completed blocks in input order and release them immediately on write.
+pub fn process(
+    input: &mut (impl Read + Seek),
+    output: &mut impl Write,
+    compress: bool,
+    mut options: Options,
+) -> io::Result<()> {
+    let mut layout = Layout::open(input, output, compress, &mut options)?;
+    let workers = options
+        .threads
+        .min(thread::available_parallelism().map_or(1, usize::from));
+    thread::scope(|scope| -> io::Result<()> {
+        let mut pending = VecDeque::new();
+        let mut available = options.memory;
+        let mut next = layout.next(input, options.block_size)?;
+        while next.is_some() || !pending.is_empty() {
+            while pending.len() < workers
+                && let Some(block) = &next
+            {
+                let cost = block.memory(options.profile)?;
+                if cost > options.memory {
+                    return Err(io::Error::other(format!(
+                        "block needs at least {} MiB; increase --memory or encode smaller blocks",
+                        cost.div_ceil(MIB)
+                    )));
+                }
+                if cost > available {
+                    break;
+                }
+                available -= cost;
+                let bytes = block.read(input)?;
+                let operation = block.operation;
+                let worker = thread::Builder::new()
+                    .spawn_scoped(scope, move || transform(operation, &bytes, options.profile))?;
+                pending.push_back((cost, worker));
+                next = layout.next(input, options.block_size)?;
+            }
+            if let Some((cost, worker)) = pending.pop_front() {
+                worker
+                    .join()
+                    .map_err(|_| io::Error::other("worker failed"))??
+                    .write(output)?;
+                available += cost;
+            }
+        }
+        if input.read(&mut [0])? != 0 {
+            return Err(invalid());
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -134,14 +266,48 @@ mod tests {
     use super::*;
 
     fn encode(data: &[u8], threads: usize) -> Vec<u8> {
-        super::encode(
-            data,
+        let mut output = Vec::new();
+        process(
+            &mut std::io::Cursor::new(data),
+            &mut output,
+            true,
             Options {
                 threads,
                 block_size: 17,
                 ..Options::default()
             },
         )
+        .unwrap();
+        output
+    }
+
+    fn decode(data: &[u8], threads: usize) -> Option<Vec<u8>> {
+        let mut output = Vec::new();
+        process(
+            &mut std::io::Cursor::new(data),
+            &mut output,
+            false,
+            Options {
+                threads,
+                ..Options::default()
+            },
+        )
+        .ok()?;
+        Some(output)
+    }
+
+    #[test]
+    fn budgets_and_lengths_are_checked_before_allocating() {
+        let mut input = std::io::Cursor::new(TEXT);
+        let options = Options {
+            memory: 1,
+            ..Options::default()
+        };
+        assert!(process(&mut input, &mut Vec::new(), true, options).is_err());
+        let mut archive = encode(TEXT, 1);
+        archive[6..14].copy_from_slice(&u64::MAX.to_le_bytes());
+        archive[26..34].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode(&archive, 1).is_none());
     }
 
     const TEXT: &[u8] = b"the quick brown fox jumps over the lazy dog, again and again";
