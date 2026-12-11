@@ -78,8 +78,8 @@ impl Predictor {
 
     /// Everybody learns from the bit that really came.
     pub fn update(&mut self, bit: bool) {
-        self.mixer.update(bit);
-        self.match_mixer.update(bit);
+        self.mixer.update(bit, &self.inputs);
+        self.match_mixer.update(bit, &self.inputs);
         self.apm.update(bit);
         for model in &mut self.models {
             model.update(bit);

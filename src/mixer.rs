@@ -78,7 +78,6 @@ pub type Inputs = [i32; MAX_INPUTS];
 /// It learns while coding which model it can trust.
 pub struct Mixer {
     weights: Vec<Inputs>, // one row of weights per set
-    inputs: Inputs,       // the inputs of the current bit, kept for learning
     set: usize,           // which row is used for the current bit
     output: u32,          // last mixed probability
 }
@@ -91,7 +90,6 @@ impl Mixer {
         row[..input_count].fill(WEIGHT_ONE / input_count as i32);
         Mixer {
             weights: vec![row; set_count],
-            inputs: [0; MAX_INPUTS],
             set: 0,
             output: PROB_SCALE / 2,
         }
@@ -101,9 +99,7 @@ impl Mixer {
     /// The result is stretched like the inputs: a logit.
     pub fn mix(&mut self, inputs: &Inputs, set: usize) -> i32 {
         self.set = set;
-        self.inputs = *inputs;
-        let dot: i64 = self
-            .inputs
+        let dot: i64 = inputs
             .iter()
             .zip(&self.weights[set])
             .map(|(&input, &weight)| input as i64 * weight as i64)
@@ -115,9 +111,9 @@ impl Mixer {
 
     /// One step of gradient descent: weight_i += error * stretch(p_i).
     /// Models that pointed in the right direction get more weight.
-    pub fn update(&mut self, bit: bool) {
+    pub fn update(&mut self, bit: bool, inputs: &Inputs) {
         let error = ((bit as i32) << PROB_BITS) - self.output as i32;
-        for (weight, &input) in self.weights[self.set].iter_mut().zip(&self.inputs) {
+        for (weight, &input) in self.weights[self.set].iter_mut().zip(inputs) {
             *weight += (input * error) >> MIXER_SHIFT;
         }
     }
@@ -127,13 +123,16 @@ impl Mixer {
 mod tests {
     use super::*;
 
-    /// Stretches the probabilities, mixes them and returns a probability again.
-    fn mix_probs(mixer: &mut Mixer, probs: &[u32], set: usize) -> u32 {
+    fn stretch_inputs(probs: &[u32]) -> Inputs {
         let mut inputs = [0; MAX_INPUTS];
         for (input, &p) in inputs.iter_mut().zip(probs) {
             *input = stretch(p);
         }
-        squash(mixer.mix(&inputs, set)).clamp(PROB_MIN, PROB_MAX)
+        inputs
+    }
+
+    fn mix_probs(mixer: &mut Mixer, probs: &[u32], set: usize) -> u32 {
+        squash(mixer.mix(&stretch_inputs(probs), set)).clamp(PROB_MIN, PROB_MAX)
     }
 
     #[test]
@@ -173,8 +172,9 @@ mod tests {
             } else {
                 (says_zero, says_one)
             };
-            mix_probs(&mut mixer, &[a, b], 0);
-            mixer.update(bit);
+            let inputs = stretch_inputs(&[a, b]);
+            mixer.mix(&inputs, 0);
+            mixer.update(bit, &inputs);
         }
         // Now A says 1 and B says 0. The mixer should be MORE sure than A alone:
         // it learned to believe A and to believe the opposite of B.
@@ -202,8 +202,9 @@ mod tests {
             };
             let set = i % 2;
             let probs = if set == 0 { [truth, lie] } else { [lie, truth] };
-            mix_probs(&mut mixer, &probs, set);
-            mixer.update(bit);
+            let inputs = stretch_inputs(&probs);
+            mixer.mix(&inputs, set);
+            mixer.update(bit, &inputs);
         }
         // A says 1, B says 0
         let in_set0 = mix_probs(&mut mixer, &[says_one, says_zero], 0);
