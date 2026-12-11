@@ -23,11 +23,11 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    pub fn new() -> Self {
+    pub fn new(output: Vec<u8>) -> Self {
         Encoder {
             low: 0,
             high: u32::MAX,
-            output: Vec::new(),
+            output,
         }
     }
 
@@ -140,7 +140,7 @@ mod tests {
     /// Encodes all bits with a fixed probability, decodes them again,
     /// checks every bit and returns the compressed size.
     fn roundtrip(bits: &[bool], p1: u32) -> usize {
-        let mut encoder = Encoder::new();
+        let mut encoder = Encoder::new(Vec::new());
         for &bit in bits {
             encoder.encode(bit, p1);
         }
