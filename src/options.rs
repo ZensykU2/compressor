@@ -68,6 +68,7 @@ fn size(value: &str) -> Option<usize> {
 impl Options {
     pub fn parse(mut args: &[String], compress: bool) -> Result<(Self, &str, &str), &'static str> {
         let mut options = Self::default();
+        let mut block_size = None;
         while args.len() > 2 {
             let (flag, value) = (&args[0], &args[1]);
             match flag.as_str() {
@@ -90,14 +91,21 @@ impl Options {
                     }
                 }
                 "--block-size" if compress => {
-                    options.block_size = size(value)
-                        .filter(|&n| u32::try_from(n).is_ok())
-                        .ok_or("block size must be between 1 byte and 4 GiB minus one byte")?
+                    block_size = Some(
+                        size(value)
+                            .filter(|&n| u32::try_from(n).is_ok())
+                            .ok_or("block size must be between 1 byte and 4 GiB minus one byte")?,
+                    )
                 }
                 _ => return Err("unknown option or extra argument"),
             }
             args = &args[2..];
         }
+        // Compact should fit a 64 MiB budget even on a long stream.
+        options.block_size = block_size.unwrap_or(match options.profile {
+            Profile::Compact => 8 * MIB,
+            Profile::Standard | Profile::Max => options.block_size,
+        });
         match args {
             [input, output] => Ok((options, input, output)),
             _ => Err("expected input and output paths"),
@@ -111,4 +119,21 @@ fn sizes_are_nonzero_and_checked() {
     assert_eq!(size("1k"), Some(1024));
     assert_eq!(size("0"), None);
     assert_eq!(size(&format!("{}G", usize::MAX)), None);
+}
+
+#[test]
+fn compact_default_and_explicit_block_size_are_order_independent() {
+    for (flags, mib) in [
+        ("--profile compact", 8),
+        ("--block-size 4M --profile compact", 4),
+        ("--profile max --block-size 16M", 16),
+        ("-t 4", 64),
+    ] {
+        let args: Vec<_> = format!("{flags} input output")
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let (options, _, _) = Options::parse(&args, true).unwrap();
+        assert_eq!(options.block_size, mib * MIB);
+    }
 }

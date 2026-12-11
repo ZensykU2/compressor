@@ -363,6 +363,22 @@ mod tests {
     }
 
     #[test]
+    fn compact_stream_fits_a_small_budget() {
+        let options = Options {
+            profile: Profile::Compact,
+            memory: 64 * MIB,
+            block_size: 8 * MIB,
+            ..Options::default()
+        };
+        let block = Block {
+            input_size: options.block_size,
+            original: options.block_size,
+            operation: Operation::Encode,
+        };
+        assert!(block.memory(options.profile).unwrap() <= options.memory);
+    }
+
+    #[test]
     fn budgets_and_lengths_are_checked_before_allocating() {
         let mut input = std::io::Cursor::new(TEXT);
         let options = Options {
