@@ -36,16 +36,51 @@ fn next_word_hash(word: u64, byte: u8) -> u64 {
     }
 }
 
-/// Predicts the next bit from what came before.
+/// All models observe the same prefix. Advance the two bit trees only once.
+pub struct ContextState {
+    history: u64,
+    word: u64,
+    pub node: usize,
+    pub slot: usize,
+}
+
+impl ContextState {
+    pub fn new() -> Self {
+        Self {
+            history: 0,
+            word: 0,
+            node: 1,
+            slot: 1,
+        }
+    }
+
+    pub fn last_byte(&self) -> usize {
+        self.history as u8 as usize
+    }
+
+    /// True when the next bit needs a new hash line.
+    pub fn advance(&mut self, bit: bool) -> bool {
+        self.node = self.node * 2 + bit as usize;
+        self.slot = self.slot * 2 + bit as usize;
+        if self.slot <= COUNTERS_PER_LINE {
+            return false;
+        }
+        self.slot = 1;
+        if self.node >= NODES {
+            let byte = (self.node - NODES) as u8;
+            self.history = ((self.history << u8::BITS) | byte as u64) & last_bytes(MAX_ORDER);
+            self.word = next_word_hash(self.word, byte);
+            self.node = 1;
+        }
+        true
+    }
+}
+
 pub struct ContextModel {
     table: HashTable,
     context: Context,
-    history: u64,    // the last MAX_ORDER bytes
-    word: u64,       // hash of the current word
-    node: usize,     // position in the bit tree of the whole byte (1..=255)
-    line: usize,     // where the counters for the current half byte are
-    slot: usize,     // position in the bit tree of the half byte (1..=15)
-    map: HistoryMap, // turns the bit history of a counter into a probability
+    line: usize,
+    map: HistoryMap,
 }
 
 impl ContextModel {
@@ -77,66 +112,44 @@ impl ContextModel {
                 sparse && !matches!(context, Context::Bytes(0 | 255)),
             ),
             context,
-            history: 0,
-            word: 0,
-            node: 1,
             line: 0,
-            slot: 1,
             map: HistoryMap::new(),
         };
-        model.find_line();
+        model.find_line(&ContextState::new());
         model
     }
 
     /// Finds the line for the next half byte. The node is part of the key:
     /// 1 = first half, 16..=31 = second half after each possible first half.
-    fn find_line(&mut self) {
+    pub fn find_line(&mut self, state: &ContextState) {
         let context = match self.context {
-            Context::Bytes(mask) => self.history & mask,
-            Context::Word => self.word,
+            Context::Bytes(mask) => state.history & mask,
+            Context::Word => state.word,
         };
-        let key = (context << u8::BITS) | self.node as u64;
+        let key = (context << u8::BITS) | state.node as u64;
         self.line = match self.context {
             // One first nibble and 16 possible second nibbles per context.
             // All these keys fit their original four-way groups without eviction.
             Context::Bytes(0 | 255) => {
-                let nibble = if self.node == 1 { 0 } else { self.node - 15 };
+                let nibble = if state.node == 1 { 0 } else { state.node - 15 };
                 context as usize * LINES_PER_BYTE_CONTEXT + nibble
             }
             _ => self.table.find(key),
         };
-        self.slot = 1;
     }
 
     /// Two opinions that the next bit is 1, in the coder's units: the counter itself,
     /// and what usually came after the same last bits. Both read the same counter.
-    pub fn predict(&self) -> [u32; 2] {
-        let counter = self.table.counter(self.line, self.slot - 1);
+    pub fn predict(&self, slot: usize) -> [u32; 2] {
+        let counter = self.table.counter(self.line, slot - 1);
         [counter.predict(), self.map.predict(counter.history())]
     }
 
-    /// Learn from the bit that really came, then move to the next context.
-    pub fn update(&mut self, bit: bool) {
-        let counter = self.table.counter_mut(self.line, self.slot - 1);
+    /// Update the map from the old history before shifting in the new bit.
+    pub fn update(&mut self, bit: bool, slot: usize) {
+        let counter = self.table.counter_mut(self.line, slot - 1);
         self.map.update(counter.history(), bit);
         counter.update(bit);
-
-        self.node = self.node * 2 + bit as usize;
-        self.slot = self.slot * 2 + bit as usize;
-        if self.node >= NODES {
-            let byte = (self.node - NODES) as u8;
-            match self.context {
-                Context::Bytes(_) => {
-                    self.history =
-                        ((self.history << u8::BITS) | byte as u64) & last_bytes(MAX_ORDER)
-                }
-                Context::Word => self.word = next_word_hash(self.word, byte),
-            }
-            self.node = 1;
-        }
-        if self.slot > COUNTERS_PER_LINE {
-            self.find_line(); // only twice per byte, not for every bit
-        }
     }
 }
 
@@ -145,8 +158,25 @@ mod tests {
     use super::*;
     use crate::arithmetic::{PROB_MAX, PROB_MIN, PROB_SCALE};
 
+    struct TestModel(ContextModel, ContextState);
+
+    impl TestModel {
+        fn new(order: u32, sparse: bool) -> Self {
+            Self(ContextModel::new(order, sparse), ContextState::new())
+        }
+        fn predict(&self) -> [u32; 2] {
+            self.0.predict(self.1.slot)
+        }
+        fn update(&mut self, bit: bool) {
+            self.0.update(bit, self.1.slot);
+            if self.1.advance(bit) {
+                self.0.find_line(&self.1);
+            }
+        }
+    }
+
     /// Feeds one byte into the model and returns how many bits it would cost.
-    fn cost_in_bits(model: &mut ContextModel, byte: u8) -> f64 {
+    fn cost_in_bits(model: &mut TestModel, byte: u8) -> f64 {
         let mut bits = 0.0;
         for i in (0..u8::BITS).rev() {
             let bit = (byte >> i) & 1 == 1;
@@ -161,14 +191,14 @@ mod tests {
     #[test]
     fn starts_at_fifty_percent() {
         for order in 0..=MAX_ORDER {
-            assert_eq!(ContextModel::new(order, true).predict()[0], PROB_SCALE / 2);
+            assert_eq!(TestModel::new(order, true).predict()[0], PROB_SCALE / 2);
         }
     }
 
     #[test]
     fn order1_learns_what_follows_what() {
-        let mut order0 = ContextModel::new(0, true);
-        let mut order1 = ContextModel::new(1, true);
+        let mut order0 = TestModel::new(0, true);
+        let mut order1 = TestModel::new(1, true);
         // Train both on "abababab..."
         for _ in 0..1000 {
             for &byte in b"ab" {
@@ -188,7 +218,7 @@ mod tests {
 
     #[test]
     fn first_observation_counts_a_lot() {
-        let mut model = ContextModel::new(0, true);
+        let mut model = TestModel::new(0, true);
         cost_in_bits(&mut model, 0xFF); // the first bit of a byte was a 1 once
         // One 1 seen: 50 % -> 75 %, not just 50 % -> 53 % as with a fixed rate
         assert_eq!(model.predict()[0], PROB_SCALE * 3 / 4);
@@ -196,8 +226,8 @@ mod tests {
 
     #[test]
     fn order3_sees_further_back() {
-        let mut order2 = ContextModel::new(2, true);
-        let mut order3 = ContextModel::new(3, true);
+        let mut order2 = TestModel::new(2, true);
+        let mut order3 = TestModel::new(3, true);
         // After "ab" comes '1' or '2'. Only the byte BEFORE "ab" tells which one.
         for _ in 0..1000 {
             for &byte in b"xab1yab2" {
@@ -219,12 +249,12 @@ mod tests {
     #[test]
     fn prediction_stays_in_valid_range() {
         for order in 0..=MAX_ORDER {
-            let mut model = ContextModel::new(order, true);
+            let mut model = TestModel::new(order, true);
             for i in 0..10_000 {
                 model.update(i % 3 == 0);
                 assert!((PROB_MIN..=PROB_MAX).contains(&model.predict()[0]));
             }
-            let mut model = ContextModel::new(order, true);
+            let mut model = TestModel::new(order, true);
             for _ in 0..10_000 {
                 model.update(false);
                 assert!((PROB_MIN..=PROB_MAX).contains(&model.predict()[0]));
@@ -234,8 +264,11 @@ mod tests {
 
     #[test]
     fn sparse_context_skips_the_last_byte() {
-        let mut sparse = ContextModel::with_mask(0xFF_FF00, true);
-        let mut order2 = ContextModel::new(2, true);
+        let mut sparse = TestModel(
+            ContextModel::with_mask(0xFF_FF00, true),
+            ContextState::new(),
+        );
+        let mut order2 = TestModel::new(2, true);
         // After "_x" and any one byte comes '1'
         for _ in 0..1000 {
             for &byte in b"_xy1" {
