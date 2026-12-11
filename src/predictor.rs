@@ -3,6 +3,7 @@ use crate::arithmetic::{PROB_MAX, PROB_MIN};
 use crate::match_model::{LENGTH_GROUPS, MatchModel};
 use crate::mixer::{Inputs, MAX_INPUTS, Mixer, squash, stretch};
 use crate::model::{ContextModel, ContextState, NODES};
+use crate::options::Profile;
 
 /// The context models that run side by side.
 const ORDERS: [u32; 6] = [0, 1, 2, 3, 4, 6];
@@ -31,19 +32,19 @@ pub struct Predictor {
 }
 
 impl Predictor {
-    pub fn new(block_len: usize) -> Self {
+    pub fn new(block_len: usize, profile: Profile) -> Self {
         // Only the backing store changes. Hash keys and eviction order are format invariants.
         let sparse = block_len <= 32 * 1024;
         let mut models: Vec<ContextModel> = ORDERS
             .iter()
-            .map(|&order| ContextModel::new(order, sparse))
+            .map(|&order| ContextModel::new(order, sparse, profile))
             .collect();
-        models.push(ContextModel::with_mask(SPARSE_MASK, sparse));
-        models.push(ContextModel::word(sparse));
+        models.push(ContextModel::with_mask(SPARSE_MASK, sparse, profile));
+        models.push(ContextModel::word(sparse, profile));
         Predictor {
             models,
             inputs: [0; MAX_INPUTS],
-            match_model: MatchModel::new(sparse),
+            match_model: MatchModel::new(sparse, profile.match_bits()),
             mixer: Mixer::new(INPUTS, WEIGHT_SETS),
             match_mixer: Mixer::new(INPUTS, LENGTH_GROUPS),
             state: ContextState::new(),

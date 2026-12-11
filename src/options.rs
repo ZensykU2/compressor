@@ -1,7 +1,40 @@
 pub const MIB: usize = 1 << 20;
 
+/// The numeric IDs and hash widths are part of the file format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Profile {
+    Standard = 1,
+    Compact = 2,
+    Max = 3,
+}
+
+impl Profile {
+    pub fn from_id(id: u8) -> Option<Self> {
+        match id {
+            1 => Some(Self::Standard),
+            2 => Some(Self::Compact),
+            3 => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    pub fn line_bits(self) -> u32 {
+        match self {
+            Self::Standard => 18,
+            Self::Compact => 16,
+            Self::Max => 19,
+        }
+    }
+
+    pub fn match_bits(self) -> u32 {
+        self.line_bits() + 4
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Options {
+    pub profile: Profile,
     pub threads: usize,
     pub block_size: usize,
 }
@@ -9,6 +42,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            profile: Profile::Standard,
             threads: 1,
             block_size: 64 * MIB,
         }
@@ -41,6 +75,14 @@ impl Options {
                         .ok()
                         .filter(|&n| n > 0)
                         .ok_or("expected -t N with N >= 1")?
+                }
+                "--profile" if compress => {
+                    options.profile = match value.as_str() {
+                        "standard" => Profile::Standard,
+                        "compact" => Profile::Compact,
+                        "max" => Profile::Max,
+                        _ => return Err("expected --profile compact, standard or max"),
+                    }
                 }
                 "--block-size" if compress => {
                     options.block_size = size(value)

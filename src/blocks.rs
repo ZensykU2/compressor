@@ -1,10 +1,9 @@
 use crate::checksum::checksum;
 use crate::cm;
-use crate::options::Options;
+use crate::options::{Options, Profile};
 
 const MAGIC: &[u8; 4] = b"MLCM";
 const VERSION: u8 = 1;
-const MODEL: u8 = 1;
 use std::thread;
 
 /// The file starts with the number of blocks as a u32.
@@ -40,11 +39,11 @@ fn in_parallel<T: Sync, R: Send>(
 pub fn encode(data: &[u8], options: Options) -> Vec<u8> {
     let blocks: Vec<&[u8]> = data.chunks(options.block_size).collect();
     let threads = options.threads;
-    let compressed = in_parallel(&blocks, threads, |block| cm::encode(block));
+    let compressed = in_parallel(&blocks, threads, |block| cm::encode(block, options.profile));
 
     let mut output = Vec::new();
     output.extend_from_slice(MAGIC);
-    output.extend_from_slice(&[VERSION, MODEL]);
+    output.extend_from_slice(&[VERSION, options.profile as u8]);
     output.extend_from_slice(&(data.len() as u64).to_le_bytes());
     for (block, original) in compressed.iter().zip(blocks) {
         output.extend_from_slice(&(block.len() as u64).to_le_bytes());
@@ -58,7 +57,8 @@ pub fn decode(input: &[u8], threads: usize) -> Option<Vec<u8>> {
     let Some(header) = input.strip_prefix(MAGIC) else {
         return decode_legacy(input, threads);
     };
-    let header = header.strip_prefix(&[VERSION, MODEL])?;
+    let (id, header) = header.strip_prefix(&[VERSION])?.split_first()?;
+    let profile = Profile::from_id(*id)?;
     let (length, mut rest) = header.split_first_chunk::<8>()?;
     let mut remaining = u64::from_le_bytes(*length);
     let mut blocks = Vec::new();
@@ -81,7 +81,7 @@ pub fn decode(input: &[u8], threads: usize) -> Option<Vec<u8>> {
     }
     let mut output = Vec::new();
     for result in in_parallel(&blocks, threads, |&(block, expected)| {
-        let bytes = cm::decode(block)?;
+        let bytes = cm::decode(block, profile)?;
         (checksum(block, &bytes) == expected).then_some(bytes)
     }) {
         output.extend(result?);
@@ -117,7 +117,9 @@ fn decode_legacy(input: &[u8], threads: usize) -> Option<Vec<u8>> {
     }
 
     let mut output = Vec::new();
-    for block in in_parallel(&blocks, threads, |block| cm::decode(block)) {
+    for block in in_parallel(&blocks, threads, |block| {
+        cm::decode(block, Profile::Standard)
+    }) {
         output.extend(block?);
     }
     Some(output)
@@ -133,6 +135,7 @@ mod tests {
             Options {
                 threads,
                 block_size: 17,
+                ..Options::default()
             },
         )
     }

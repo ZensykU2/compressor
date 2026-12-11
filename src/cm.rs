@@ -1,13 +1,14 @@
 use crate::arithmetic::{Decoder, Encoder};
+use crate::options::Profile;
 use crate::predictor::Predictor;
 
 const LENGTH_SIZE: usize = size_of::<u64>();
 
-pub fn encode(data: &[u8]) -> Vec<u8> {
+pub fn encode(data: &[u8], profile: Profile) -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(&(data.len() as u64).to_le_bytes());
 
-    let mut predictor = Predictor::new(data.len());
+    let mut predictor = Predictor::new(data.len(), profile);
     let mut encoder = Encoder::new(output);
     for (index, &byte) in data.iter().enumerate() {
         for i in (0..u8::BITS).rev() {
@@ -20,14 +21,14 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
     encoder.finish()
 }
 
-pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
+pub fn decode(input: &[u8], profile: Profile) -> Option<Vec<u8>> {
     if input.len() < LENGTH_SIZE + 4 {
         return None;
     }
     let original_len =
         usize::try_from(u64::from_le_bytes(input[..LENGTH_SIZE].try_into().ok()?)).ok()?;
 
-    let mut predictor = Predictor::new(original_len);
+    let mut predictor = Predictor::new(original_len, profile);
     let mut decoder = Decoder::new(&input[LENGTH_SIZE..]);
     let mut output = Vec::new();
     for _ in 0..original_len {
@@ -50,6 +51,12 @@ pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn encode(data: &[u8]) -> Vec<u8> {
+        super::encode(data, Profile::Standard)
+    }
+    fn decode(data: &[u8]) -> Option<Vec<u8>> {
+        super::decode(data, Profile::Standard)
+    }
 
     fn roundtrip(data: &[u8]) -> usize {
         let compressed = encode(data);

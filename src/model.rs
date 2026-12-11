@@ -1,5 +1,6 @@
-use crate::hash_table::{COUNTERS_PER_LINE, HASH_LINES, HASH_MULTIPLIER, HashTable};
+use crate::hash_table::{COUNTERS_PER_LINE, HASH_MULTIPLIER, HashTable};
 use crate::history_map::HistoryMap;
+use crate::options::Profile;
 
 const LINES_PER_BYTE_CONTEXT: usize = 17;
 
@@ -85,29 +86,29 @@ pub struct ContextModel {
 
 impl ContextModel {
     /// Uses the last `order` bytes as context.
-    pub fn new(order: u32, sparse: bool) -> Self {
+    pub fn new(order: u32, sparse: bool, profile: Profile) -> Self {
         assert!(order <= MAX_ORDER, "order too large");
-        Self::with_context(Context::Bytes(last_bytes(order)), sparse)
+        Self::with_context(Context::Bytes(last_bytes(order)), sparse, profile)
     }
 
     /// Uses the bytes that `mask` keeps, e.g. 0xFF_0000 = only the third last byte.
-    pub fn with_mask(mask: u64, sparse: bool) -> Self {
+    pub fn with_mask(mask: u64, sparse: bool, profile: Profile) -> Self {
         assert!(mask <= last_bytes(MAX_ORDER), "mask reaches too far back");
-        Self::with_context(Context::Bytes(mask), sparse)
+        Self::with_context(Context::Bytes(mask), sparse, profile)
     }
 
     /// Uses the current word as context, no matter how long it is.
-    pub fn word(sparse: bool) -> Self {
-        Self::with_context(Context::Word, sparse)
+    pub fn word(sparse: bool, profile: Profile) -> Self {
+        Self::with_context(Context::Word, sparse, profile)
     }
 
-    fn with_context(context: Context, sparse: bool) -> Self {
+    fn with_context(context: Context, sparse: bool, profile: Profile) -> Self {
         let mut model = ContextModel {
             table: HashTable::new(
                 match context {
                     Context::Bytes(0) => LINES_PER_BYTE_CONTEXT,
                     Context::Bytes(255) => 256 * LINES_PER_BYTE_CONTEXT,
-                    _ => HASH_LINES,
+                    _ => 1 << profile.line_bits(),
                 },
                 sparse && !matches!(context, Context::Bytes(0 | 255)),
             ),
@@ -162,7 +163,10 @@ mod tests {
 
     impl TestModel {
         fn new(order: u32, sparse: bool) -> Self {
-            Self(ContextModel::new(order, sparse), ContextState::new())
+            Self(
+                ContextModel::new(order, sparse, Profile::Standard),
+                ContextState::new(),
+            )
         }
         fn predict(&self) -> [u32; 2] {
             self.0.predict(self.1.slot)
@@ -265,7 +269,7 @@ mod tests {
     #[test]
     fn sparse_context_skips_the_last_byte() {
         let mut sparse = TestModel(
-            ContextModel::with_mask(0xFF_FF00, true),
+            ContextModel::with_mask(0xFF_FF00, true, Profile::Standard),
             ContextState::new(),
         );
         let mut order2 = TestModel::new(2, true);

@@ -6,10 +6,6 @@ pub const HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Half a byte has 15 positions in its bit tree.
 pub const COUNTERS_PER_LINE: usize = 15;
 
-/// The table has 2^LINE_BITS lines of 64 bytes: 16 MiB.
-const LINE_BITS: u32 = 18;
-pub const HASH_LINES: usize = 1 << LINE_BITS;
-
 /// How many neighbouring lines a context may use. Must be a power of two.
 const WAYS: usize = 4;
 
@@ -28,6 +24,7 @@ const _: () = assert!(size_of::<Line>() == 64, "a line must fill one cache line"
 /// Remembers the counters of the contexts that really appear.
 pub struct HashTable {
     lines: Vec<Line>,
+    line_bits: u32,
     // Sparse blocks remap whole groups. A zero entry means untouched.
     groups: Vec<u32>,
 }
@@ -45,6 +42,7 @@ impl HashTable {
             counters: [Counter::NEW; COUNTERS_PER_LINE],
         };
         HashTable {
+            line_bits: lines.ilog2(),
             lines: if sparse {
                 Vec::new()
             } else {
@@ -63,8 +61,8 @@ impl HashTable {
     pub fn find(&mut self, key: u64) -> usize {
         let h = hash(key);
         // The top bits choose the line, the 16 bits below them are the check
-        let first = (h >> (u64::BITS - LINE_BITS)) as usize;
-        let check = (h >> (u64::BITS - LINE_BITS - u16::BITS)) as u16;
+        let first = (h >> (u64::BITS - self.line_bits)) as usize;
+        let check = (h >> (u64::BITS - self.line_bits - u16::BITS)) as u16;
 
         let first = if self.groups.is_empty() {
             first
@@ -116,6 +114,7 @@ impl HashTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const HASH_LINES: usize = 1 << 18;
 
     #[test]
     fn sparse_groups_keep_the_same_hits_and_evictions() {
@@ -143,7 +142,7 @@ mod tests {
     fn the_least_used_line_is_replaced() {
         let mut table = HashTable::new(HASH_LINES, false);
         // Look for WAYS + 1 keys that share the same group of lines
-        let group = |key: u64| (hash(key) >> (u64::BITS - LINE_BITS)) as usize / WAYS;
+        let group = |key: u64| (hash(key) >> (u64::BITS - table.line_bits)) as usize / WAYS;
         let keys: Vec<u64> = (1..)
             .filter(|&key| group(key) == group(1))
             .take(WAYS + 1)

@@ -23,7 +23,9 @@ fn main() {
     if args.len() < 3 {
         eprintln!("Usage:");
         eprintln!("  compressor entropy <file>");
-        eprintln!("  compressor compress [-t N] [--block-size 64M] <input> <output>");
+        eprintln!(
+            "  compressor compress [-t N] [--block-size 64M] [--profile standard|compact|max] <input> <output>"
+        );
         eprintln!("  compressor decompress [-t N] <input> <output>");
         process::exit(1);
     }
