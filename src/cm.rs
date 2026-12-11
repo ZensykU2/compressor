@@ -9,12 +9,13 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
 
     let mut predictor = Predictor::new(data.len());
     let mut encoder = Encoder::new(output);
-    for &byte in data {
+    for (index, &byte) in data.iter().enumerate() {
         for i in (0..u8::BITS).rev() {
             let bit = (byte >> i) & 1 == 1;
             encoder.encode(bit, predictor.predict());
             predictor.update(bit);
         }
+        predictor.finish_byte(&data[..=index]);
     }
     encoder.finish()
 }
@@ -37,6 +38,7 @@ pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
             byte = (byte << 1) | bit as u8;
         }
         output.push(byte);
+        predictor.finish_byte(&output);
 
         if decoder.is_past_end() {
             return None;

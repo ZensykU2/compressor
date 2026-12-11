@@ -1,7 +1,6 @@
 use crate::arithmetic::PROB_SCALE;
 use crate::counter::Counter;
 use crate::hash_table::HASH_MULTIPLIER;
-use crate::model::NODES;
 use std::collections::HashMap;
 
 /// A match must be at least this long before trusting it.
@@ -22,13 +21,12 @@ const RECENT_MASK: u64 = (1 << (u8::BITS * MIN_MATCH as u32)) - 1;
 /// Finds the last time the recent bytes appeared and predicts that
 /// the same byte follows again
 pub struct MatchModel {
-    history: Vec<u8>,
+    expected: u8,
     recent: u64,
     table: Vec<u32>,
     sparse_positions: HashMap<usize, u32>,
     match_ptr: usize,
     length: usize,
-    node: usize,
     bit_count: u32,
     counters: Vec<Counter>,
 }
@@ -36,7 +34,7 @@ pub struct MatchModel {
 impl MatchModel {
     pub fn new(sparse: bool) -> Self {
         MatchModel {
-            history: Vec::new(),
+            expected: 0,
             recent: 0,
             table: if sparse {
                 Vec::new()
@@ -46,7 +44,6 @@ impl MatchModel {
             sparse_positions: HashMap::new(),
             match_ptr: 0,
             length: 0,
-            node: 1,
             bit_count: 0,
             counters: vec![Counter::NEW; (MAX_LENGTH_BUCKET + 1) * 2],
         }
@@ -54,8 +51,7 @@ impl MatchModel {
 
     /// The bit the match predicts for the current position.
     fn expected_bit(&self) -> usize {
-        let byte = self.history[self.match_ptr];
-        ((byte >> (u8::BITS - 1 - self.bit_count)) & 1) as usize
+        ((self.expected >> (u8::BITS - 1 - self.bit_count)) & 1) as usize
     }
 
     fn slot(&self) -> usize {
@@ -85,19 +81,22 @@ impl MatchModel {
             }
         }
 
-        self.node = self.node * 2 + bit as usize;
         self.bit_count += 1;
-        if self.bit_count == u8::BITS {
-            let byte = (self.node - NODES) as u8;
-            self.history.push(byte);
-            self.recent = ((self.recent << u8::BITS) | byte as u64) & RECENT_MASK;
-            self.node = 1;
-            self.bit_count = 0;
-            if self.length > 0 {
-                self.length += 1;
-                self.match_ptr += 1;
-            }
-            self.find_match();
+    }
+
+    /// Borrow just the completed prefix, including the byte we just learned.
+    pub fn finish_byte(&mut self, history: &[u8]) {
+        debug_assert_eq!(self.bit_count, u8::BITS);
+        self.bit_count = 0;
+        let byte = history[history.len() - 1];
+        self.recent = ((self.recent << u8::BITS) | byte as u64) & RECENT_MASK;
+        if self.length > 0 {
+            self.length += 1;
+            self.match_ptr += 1;
+        }
+        self.find_match(history);
+        if self.length > 0 {
+            self.expected = history[self.match_ptr];
         }
     }
 
@@ -106,8 +105,8 @@ impl MatchModel {
         (self.recent.wrapping_mul(HASH_MULTIPLIER) >> (u64::BITS - MATCH_TABLE_BITS)) as usize
     }
 
-    fn find_match(&mut self) {
-        let end = self.history.len();
+    fn find_match(&mut self, history: &[u8]) {
+        let end = history.len();
         if end < MIN_MATCH {
             return;
         }
@@ -117,20 +116,18 @@ impl MatchModel {
         } else {
             std::mem::replace(&mut self.table[h], end as u32)
         } as usize;
-        if self.length == 0 {
-            if candidate > 0 {
-                // Check how many bytes really match, hashes could collide
-                let mut length = 0;
-                while length < candidate
-                    && length < MAX_LENGTH_BUCKET
-                    && self.history[candidate - 1 - length] == self.history[end - 1 - length]
-                {
-                    length += 1;
-                }
-                if length >= MIN_MATCH {
-                    self.length = length;
-                    self.match_ptr = candidate;
-                }
+        if self.length == 0 && candidate > 0 {
+            // Check how many bytes really match, hashes could collide
+            let mut length = 0;
+            while length < candidate
+                && length < MAX_LENGTH_BUCKET
+                && history[candidate - 1 - length] == history[end - 1 - length]
+            {
+                length += 1;
+            }
+            if length >= MIN_MATCH {
+                self.length = length;
+                self.match_ptr = candidate;
             }
         }
     }
@@ -141,7 +138,7 @@ mod tests {
     use super::*;
 
     /// Feeds one byte and returns how many bits it would cost (test only, uses f64).
-    fn cost_in_bits(model: &mut MatchModel, byte: u8) -> f64 {
+    fn cost_in_bits(model: &mut MatchModel, history: &mut Vec<u8>, byte: u8) -> f64 {
         let mut bits = 0.0;
         for i in (0..u8::BITS).rev() {
             let bit = (byte >> i) & 1 == 1;
@@ -150,6 +147,8 @@ mod tests {
             bits -= p.log2();
             model.update(bit);
         }
+        history.push(byte);
+        model.finish_byte(history);
         bits
     }
 
@@ -161,14 +160,15 @@ mod tests {
     #[test]
     fn repeated_text_gets_cheap() {
         let mut model = MatchModel::new(true);
+        let mut history = Vec::new();
         let text = b"Context mixing predicts every single bit. The match model finds long repeats.";
         let first: f64 = text
             .iter()
-            .map(|&byte| cost_in_bits(&mut model, byte))
+            .map(|&byte| cost_in_bits(&mut model, &mut history, byte))
             .sum();
         let second: f64 = text
             .iter()
-            .map(|&byte| cost_in_bits(&mut model, byte))
+            .map(|&byte| cost_in_bits(&mut model, &mut history, byte))
             .sum();
         println!("first time {first:.0} bits, second time {second:.0} bits");
         assert!(second < first / 4.0);
@@ -177,17 +177,18 @@ mod tests {
     #[test]
     fn a_wrong_byte_ends_the_match() {
         let mut model = MatchModel::new(true);
+        let mut history = Vec::new();
         // Repeat a few times, so the counters learn that matches are reliable
         for _ in 0..5 {
             for &byte in b"abcdefghij" {
-                cost_in_bits(&mut model, byte);
+                cost_in_bits(&mut model, &mut history, byte);
             }
         }
         for &byte in b"abcdefgh" {
-            cost_in_bits(&mut model, byte);
+            cost_in_bits(&mut model, &mut history, byte);
         }
         assert_ne!(model.predict(), PROB_SCALE / 2); // has an opinion: 'i' comes
-        cost_in_bits(&mut model, b'Z'); // but 'Z' comes
+        cost_in_bits(&mut model, &mut history, b'Z'); // but 'Z' comes
         assert_eq!(model.predict(), PROB_SCALE / 2); // no match anymore
     }
 

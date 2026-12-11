@@ -72,6 +72,10 @@ impl Predictor {
         (p + 3 * refined) / 4
     }
 
+    pub fn finish_byte(&mut self, history: &[u8]) {
+        self.match_model.finish_byte(history);
+    }
+
     /// Everybody learns from the bit that really came.
     pub fn update(&mut self, bit: bool) {
         self.mixer.update(bit);
