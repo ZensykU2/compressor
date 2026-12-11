@@ -5,6 +5,10 @@ edition = "2024"
 
 [dependencies]
 
+[features]
+# Experimental x86-64 hint for the first candidate of each dense hash group.
+prefetch = []
+
 [profile.release]
 # Optimize the whole program at once, so functions can be inlined across files
 lto = "fat"

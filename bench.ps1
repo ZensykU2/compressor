@@ -6,11 +6,17 @@ param(
     [string]$BlockSize = "64M",
     [string]$Memory = "512M",
     [ValidateRange(1, 1000)][int]$Runs = 1,
+    [switch]$Native,
+    [switch]$Prefetch,
     [switch]$SkipComparisons
 )
 
 $ErrorActionPreference = "Stop"
-cargo build --release --locked --quiet
+$build = @("rustc", "--release", "--locked", "--quiet")
+if ($Prefetch) { $build += @("--features", "prefetch") }
+# LLVM vectorizes the two mixer loops using the local CPU instruction set.
+if ($Native) { $build += @("--", "-Ctarget-cpu=native") }
+cargo @build
 if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
 $exe = (Resolve-Path -LiteralPath "./target/release/compressor.exe").Path
 
@@ -62,7 +68,7 @@ $archive = Join-Path $tmp "x.cmp"
 $decoded = Join-Path $tmp "x.out"
 $copy = Join-Path $tmp "x"
 try {
-    "Profile $ProfileName, $Threads thread(s), $BlockSize blocks, $Memory budget, $Runs measured run(s)"
+    "Profile $ProfileName, native=$Native, prefetch=$Prefetch, $Threads thread(s), $BlockSize blocks, $Memory budget, $Runs measured run(s)"
     "| File | Original | Compressed | Enc s | Dec s | Enc CPU s | Dec CPU s | Enc peak MiB | Dec peak MiB | gzip -9 | xz -9 | zstd -19 |"
     "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     foreach ($file in Get-ChildItem -LiteralPath $Folder -File) {

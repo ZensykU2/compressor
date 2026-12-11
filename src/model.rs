@@ -120,13 +120,24 @@ impl ContextModel {
         model
     }
 
-    /// Finds the line for the next half byte. The node is part of the key:
-    /// 1 = first half, 16..=31 = second half after each possible first half.
-    pub fn find_line(&mut self, state: &ContextState) {
-        let context = match self.context {
+    fn context_value(&self, state: &ContextState) -> u64 {
+        match self.context {
             Context::Bytes(mask) => state.history & mask,
             Context::Word => state.word,
-        };
+        }
+    }
+
+    #[cfg(all(feature = "prefetch", target_arch = "x86_64"))]
+    pub fn prefetch(&self, state: &ContextState) {
+        if !matches!(self.context, Context::Bytes(0 | 255)) {
+            self.table
+                .prefetch((self.context_value(state) << u8::BITS) | state.node as u64);
+        }
+    }
+
+    /// Select the next nibble using the full byte prefix.
+    pub fn find_line(&mut self, state: &ContextState) {
+        let context = self.context_value(state);
         let key = (context << u8::BITS) | state.node as u64;
         self.line = match self.context {
             // One first nibble and 16 possible second nibbles per context.

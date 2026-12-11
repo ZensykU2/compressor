@@ -87,6 +87,10 @@ impl Predictor {
         }
         self.match_model.update(bit);
         if self.state.advance(bit) {
+            #[cfg(all(feature = "prefetch", target_arch = "x86_64"))]
+            for model in &self.models {
+                model.prefetch(&self.state);
+            }
             for model in &mut self.models {
                 model.find_line(&self.state);
             }

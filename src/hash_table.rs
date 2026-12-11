@@ -56,6 +56,17 @@ impl HashTable {
         }
     }
 
+    #[cfg(all(feature = "prefetch", target_arch = "x86_64"))]
+    pub fn prefetch(&self, key: u64) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        if self.groups.is_empty() {
+            let first = (hash(key) >> (u64::BITS - self.line_bits)) as usize;
+            // SAFETY: x86-64 includes SSE. Indexing supplies a valid live line.
+            let line = &self.lines[first];
+            unsafe { _mm_prefetch(std::ptr::from_ref(line).cast(), _MM_HINT_T0) };
+        }
+    }
+
     /// Finds the line that belongs to `key`.
     /// If there is none, the least used of the WAYS lines is cleared and reused.
     pub fn find(&mut self, key: u64) -> usize {
