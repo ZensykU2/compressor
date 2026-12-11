@@ -57,6 +57,10 @@ impl Encoder {
         }
     }
 
+    pub fn bytes_emitted(&self) -> usize {
+        self.output.len()
+    }
+
     /// Writes the remaining bytes. `low` lies inside the final interval,
     /// so the decoder will land in the right place.
     pub fn finish(mut self) -> Vec<u8> {
@@ -89,6 +93,10 @@ impl<'a> Decoder<'a> {
             decoder.x = (decoder.x << 8) | decoder.next_byte() as u32;
         }
         decoder
+    }
+
+    pub fn consumed_all(&self) -> bool {
+        self.pos == self.input.len()
     }
 
     pub fn is_past_end(&self) -> bool {

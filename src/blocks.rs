@@ -68,7 +68,7 @@ pub fn decode(input: &[u8], threads: usize) -> Option<Vec<u8>> {
         let size = usize::try_from(u64::from_le_bytes(*size)).ok()?;
         let (block, after) = body.split_at_checked(size)?;
         let (len, _) = block.split_first_chunk::<8>()?;
-        let len = u64::from_le_bytes(*len);
+        let len = u64::from_le_bytes(*len) & !cm::RAW;
         if len == 0 || len > u32::MAX as u64 {
             return None;
         }
@@ -109,6 +109,10 @@ fn decode_legacy(input: &[u8], threads: usize) -> Option<Vec<u8>> {
             return None;
         }
         let (block, after) = body.split_at(size);
+        let (length, _) = block.split_first_chunk::<8>()?;
+        if u64::from_le_bytes(*length) > u32::MAX as u64 {
+            return None;
+        }
         blocks.push(block);
         body = after;
     }

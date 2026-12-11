@@ -2,10 +2,14 @@ use crate::arithmetic::{Decoder, Encoder};
 use crate::options::Profile;
 use crate::predictor::Predictor;
 
-const LENGTH_SIZE: usize = size_of::<u64>();
+pub const LENGTH_SIZE: usize = size_of::<u64>();
+pub const RAW: u64 = 1 << 63;
+/// Even if one input byte settles four output bytes per bit, this reserve
+/// covers the last iteration, length prefix and arithmetic termination.
+pub const SLACK: usize = LENGTH_SIZE + 32 + 4;
 
 pub fn encode(data: &[u8], profile: Profile) -> Vec<u8> {
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(data.len() + SLACK);
     output.extend_from_slice(&(data.len() as u64).to_le_bytes());
 
     let mut predictor = Predictor::new(data.len(), profile);
@@ -16,17 +20,29 @@ pub fn encode(data: &[u8], profile: Profile) -> Vec<u8> {
             encoder.encode(bit, predictor.predict());
             predictor.update(bit);
         }
+        if encoder.bytes_emitted() + 4 >= LENGTH_SIZE + data.len() {
+            // Once emitted, bytes cannot disappear. Store incompressible data verbatim.
+            let mut raw = encoder.finish();
+            raw.clear();
+            raw.extend_from_slice(&(RAW | data.len() as u64).to_le_bytes());
+            raw.extend_from_slice(data);
+            return raw;
+        }
         predictor.finish_byte(&data[..=index]);
     }
     encoder.finish()
 }
 
 pub fn decode(input: &[u8], profile: Profile) -> Option<Vec<u8>> {
-    if input.len() < LENGTH_SIZE + 4 {
+    let (length, payload) = input.split_first_chunk::<LENGTH_SIZE>()?;
+    let length = u64::from_le_bytes(*length);
+    let original_len = usize::try_from(length & !RAW).ok()?;
+    if length & RAW != 0 {
+        return (payload.len() == original_len).then(|| payload.to_vec());
+    }
+    if payload.len() < 4 {
         return None;
     }
-    let original_len =
-        usize::try_from(u64::from_le_bytes(input[..LENGTH_SIZE].try_into().ok()?)).ok()?;
 
     let mut predictor = Predictor::new(original_len, profile);
     let mut decoder = Decoder::new(&input[LENGTH_SIZE..]);
@@ -45,7 +61,7 @@ pub fn decode(input: &[u8], profile: Profile) -> Option<Vec<u8>> {
             return None;
         }
     }
-    Some(output)
+    decoder.consumed_all().then_some(output)
 }
 
 #[cfg(test)]
@@ -85,6 +101,15 @@ mod tests {
             .collect();
         let size = roundtrip(&data);
         println!("10000 random bytes -> {size} bytes");
+    }
+
+    #[test]
+    fn incompressible_block_is_stored_verbatim() {
+        let data = [7, 12, 23];
+        let block = encode(&data);
+        assert_eq!(block.len(), LENGTH_SIZE + data.len());
+        assert_ne!(block[7] & 0x80, 0);
+        assert_eq!(decode(&block).unwrap(), data);
     }
 
     #[test]
