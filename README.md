@@ -1,22 +1,60 @@
 # compressor
 
-A lossless file compressor written in Rust. It models each block independently
-and stores the original bytes when compression would make that block larger.
+A lossless compressor for single files, written in Rust. It works best when
+you can spend CPU time once to save space on data you rarely need to read.
+
+## When to use it
+
+A good first job is a **monthly database export**. Once the export finishes,
+compress the plain SQL, CSV or XML file overnight. Restore it to a separate
+file, verify the contents and compare the sizes before changing your retention
+policy. Repeated column names, tags and record layouts give the model useful
+patterns to learn.
+
+| Your situation | What to try |
+|---|---|
+| Storing rotated application logs or JSON exports | Start with `standard` on one representative file. Use a closed log so it cannot grow during compression. |
+| Archiving on a machine with little free RAM | Use `--profile compact --memory 64M` and one worker. Test restoration with the same budget. |
+| Uploading a large export over a slow connection | Compare the upload time saved with the time to compress and restore. Try `-t 8 --block-size 8M` if you have spare CPU and RAM. |
+| Keeping a rarely accessed snapshot for a long time | Compare `max` with `standard`. Keep a compatible decoder and a separate backup, and test recovery periodically. |
+
+**A measured example.** On the [Silesia corpus](BENCHMARKS.md#silesia-corpus),
+the `xml` file shrank from 5,345,280 to 350,819 bytes with `standard`. Packing
+a gzip-compressed copy of that same file grew it from 661,899 to 661,933
+bytes. A block that fails to shrink is stored verbatim, but the file and
+block headers still take space.
+
+**When to skip it.** Already compressed files such as ZIP, JPEG and MP4
+usually have little space left to save. A time-critical pipeline may also
+spend more time compressing than it saves in transfer. For example, the
+[parallel benchmark](BENCHMARKS.md#parallel-encoding) took about nine seconds
+just to encode a 49 MiB file using eight requested threads.
+
+**What the archive preserves.** MLCM stores the contents of one file.
+For a directory tree, filenames or permissions, create an uncompressed
+tar archive first. Anyone receiving an MLCM file needs a compatible decoder.
 
 ## Quick start
 
 Build the release binary and try a round trip in PowerShell with an existing
-file named `input.bin`.
+file named `input.bin`. Choose unused output paths. A successful run replaces
+the destination.
 
 ```powershell
 cargo build --release --locked
+if ($LASTEXITCODE) { throw "Build failed" }
 .\target\release\compressor.exe compress input.bin archive.mlcm
+if ($LASTEXITCODE) { throw "Compression failed" }
 .\target\release\compressor.exe decompress archive.mlcm restored.bin
+if ($LASTEXITCODE) { throw "Restore failed" }
 (Get-FileHash input.bin).Hash -eq (Get-FileHash restored.bin).Hash
+Get-Item input.bin, archive.mlcm | Select-Object Name, Length
 ```
 
-The last command should return `True`. A successful run replaces the destination.
-The decoder reads the profile and block boundaries from the archive.
+The hash comparison should return `True`. The table shows whether the archive
+saved any space. The decoder reads the profile and block boundaries from the
+archive. If it reports `archive is truncated`, check that the copy or transfer
+finished and retrieve a complete copy before retrying.
 
 ## Choosing a profile
 
@@ -64,6 +102,11 @@ authentication.
 For an MLCM v1 archive, decompress with a v1 build (for example, commit
 `2883272`) before compressing again with v2. Keep the original until you
 have verified the restored file.
+
+## Development
+
+Run `cargo test --locked` for the regression tests. See the
+[round-trip fuzzing guide](fuzz/README.md) for longer randomized checks.
 
 ## License
 
