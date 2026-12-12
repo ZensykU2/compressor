@@ -1,3 +1,11 @@
+//! MLCM v1 uses little-endian integers. The header contains `MLCM`, version
+//! (u8), profile (u8, 1 standard, 2 compact, 3 max) and original size (u64).
+//! Each block stores its packed size (u64), CRC-32/ISO-HDLC (u32) and packed
+//! bytes. The packed bytes start with the original block size (u64, bit 63
+//! marks raw data). The CRC covers the packed bytes followed by the original
+//! bytes. It does not cover the block position. The decoder concatenates
+//! blocks in archive order until it reaches the declared original size.
+
 use crate::checksum::checksum;
 use crate::cm;
 use crate::options::{MIB, Options, Profile};
