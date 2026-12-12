@@ -22,17 +22,22 @@ cargo +nightly fuzz run roundtrip -- -max_total_time=180 -max_len=4096
 
 ## Windows x64 with MSVC
 
-On the tested Visual Studio Build Tools installation, libFuzzer needs the
-coverage symbols from the MSVC runtime library below. This PowerShell variant
-runs with coverage feedback and assertions. AddressSanitizer is disabled.
+From the repository root, run one of these PowerShell commands.
 
 ```powershell
-cargo install --locked --root target/fuzz-tools cargo-fuzz
-$oldFlags = $env:RUSTFLAGS
-try {
-    $env:RUSTFLAGS = "$oldFlags -Clink-arg=clang_rt.asan_dynamic_runtime_thunk-x86_64.lib"
-    .\target\fuzz-tools\bin\cargo-fuzz.exe fuzz run -s none roundtrip -- -runs=5000 -max_len=4096
-} finally {
-    $env:RUSTFLAGS = $oldFlags
-}
+.\fuzz\run.ps1
+.\fuzz\run.ps1 -Target roundtrip -Seconds 30
 ```
+
+The first command runs `decode` for three minutes. The second runs the
+round-trip check for 30 seconds. On first use the script installs
+`cargo-fuzz` under `target/fuzz-tools` and calls the executable directly.
+It leaves the global Cargo installation and PATH unchanged.
+
+This setup was tested on stable Rust 1.99.1 with Visual Studio Build Tools
+and the x64 MSVC coverage runtime. It uses coverage feedback with
+AddressSanitizer disabled. The script restores `RUSTFLAGS` on exit.
+
+Both targets keep local inputs in `fuzz/corpus/<target>`. To start the
+decoder test with examples of your own, put small, non-sensitive MLCM
+archives in `fuzz/corpus/decode`. The corpus is ignored by Git.
