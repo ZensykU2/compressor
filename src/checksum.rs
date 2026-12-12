@@ -16,9 +16,9 @@ const TABLE: [u32; 256] = {
     table
 };
 
-pub fn checksum(encoded: &[u8], original: &[u8]) -> u32 {
+pub fn checksum(index: u64, encoded: &[u8], original: &[u8]) -> u32 {
     let mut crc = u32::MAX;
-    for &byte in encoded.iter().chain(original) {
+    for &byte in index.to_le_bytes().iter().chain(encoded).chain(original) {
         crc = (crc >> 8) ^ TABLE[(crc as u8 ^ byte) as usize];
     }
     !crc
@@ -29,7 +29,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn identical_raw_blocks_have_position_specific_checksums() {
+        // Reference CRCs from zlib for a one-byte raw block at indices 0 and 1.
+        let packed = b"\x01\0\0\0\0\0\0\x80x";
+        assert_eq!(checksum(0, packed, b"x"), 0xd0d4_b503);
+        assert_eq!(checksum(1, packed, b"x"), 0x3f86_03e2);
+    }
+
+    #[test]
     fn standard_check_value() {
-        assert_eq!(checksum(b"1234", b"56789"), 0xcbf43926);
+        let index = u64::from_le_bytes(*b"12345678");
+        assert_eq!(checksum(index, b"9", b""), 0xcbf43926);
     }
 }

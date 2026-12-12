@@ -1,10 +1,10 @@
-//! MLCM v1 uses little-endian integers. The header contains `MLCM`, version
+//! MLCM v2 uses little-endian integers. The header contains `MLCM`, version
 //! (u8), profile (u8, 1 standard, 2 compact, 3 max) and original size (u64).
 //! Each block stores its packed size (u64), CRC-32/ISO-HDLC (u32) and packed
 //! bytes. The packed bytes start with the original block size (u64, bit 63
-//! marks raw data). The CRC covers the packed bytes followed by the original
-//! bytes. It does not cover the block position. The decoder concatenates
-//! blocks in archive order until it reaches the declared original size.
+//! marks raw data). The CRC covers the zero-based block index (u64), packed
+//! bytes and original bytes, in that order. The index is implicit in the
+//! archive order and takes no space on disk.
 
 use crate::checksum::checksum;
 use crate::cm;
@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 const MAGIC: &[u8; 4] = b"MLCM";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid or damaged archive")
@@ -205,6 +205,7 @@ impl ResultBlock {
 }
 
 fn transform(
+    index: u64,
     operation: Operation,
     mut buffers: Buffers,
     profile: Profile,
@@ -212,12 +213,12 @@ fn transform(
     let crc = match operation {
         Operation::Encode => {
             buffers.output = cm::encode(&buffers.input, profile, buffers.output);
-            Some(checksum(&buffers.output, &buffers.input))
+            Some(checksum(index, &buffers.output, &buffers.input))
         }
         Operation::Decode { crc, .. } => {
             buffers.output =
                 cm::decode(&buffers.input, profile, buffers.output).ok_or_else(invalid)?;
-            if checksum(&buffers.input, &buffers.output) != crc {
+            if checksum(index, &buffers.input, &buffers.output) != crc {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "block checksum mismatch",
@@ -230,7 +231,7 @@ fn transform(
 }
 
 struct Worker {
-    jobs: Sender<(Operation, Buffers)>,
+    jobs: Sender<(u64, Operation, Buffers)>,
     results: Receiver<io::Result<ResultBlock>>,
 }
 
@@ -248,9 +249,9 @@ impl Worker {
         let (jobs, incoming) = mpsc::channel();
         let (completed, results) = mpsc::channel();
         thread::Builder::new().spawn_scoped(scope, move || {
-            for (operation, buffers) in incoming {
+            for (index, operation, buffers) in incoming {
                 if completed
-                    .send(transform(operation, buffers, profile))
+                    .send(transform(index, operation, buffers, profile))
                     .is_err()
                 {
                     break;
@@ -280,6 +281,7 @@ pub fn process(
         let mut available = options.memory_budget(workers);
         let block_limit = options.memory_budget(1);
         let mut warned_about_memory = false;
+        let mut block_index = 0;
         let mut next = layout.next(input, options.block_size)?;
         if options.threads > 1 && next.is_some() {
             match layout {
@@ -321,13 +323,15 @@ pub fn process(
                 };
                 worker
                     .jobs
-                    .send((block.operation, buffers))
+                    .send((block_index, block.operation, buffers))
                     .map_err(worker_failed)?;
+                // Count only dispatched blocks, in input order. A budget stall
+                // can leave the same block waiting across multiple iterations.
+                block_index += 1;
                 pending.push_back((cost, worker));
                 next = layout.next(input, options.block_size)?;
             }
-            // Frames have no sequence number. Their physical order determines
-            // the byte order after decoding, even when a later worker finishes first.
+            // Write in input order so the decoder derives the same CRC indices.
             if let Some((cost, worker)) = pending.pop_front() {
                 recycled = worker
                     .results
@@ -483,6 +487,37 @@ mod tests {
     }
 
     #[test]
+    fn rejects_swapped_and_duplicated_blocks_of_equal_original_size() {
+        // Keep each record intact, including its CRC, and preserve the total length.
+        fn split_record(bytes: &[u8]) -> (&[u8], &[u8]) {
+            let packed = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            bytes.split_at(12 + packed as usize)
+        }
+
+        let data = [[b'A'; 17], [b'B'; 17], [b'C'; 17]].concat();
+        let archive = encode(&data, 3);
+        let (header, records) = archive.split_at(14);
+        let (a, rest) = split_record(records);
+        let (b, c) = split_record(rest);
+        for threads in [1, 4] {
+            assert_eq!(decode(&archive, threads).unwrap(), data);
+            for damaged in [[header, b, a, c], [header, a, b, b]] {
+                let error = process(
+                    &mut std::io::Cursor::new(damaged.concat()),
+                    &mut std::io::sink(),
+                    false,
+                    Options {
+                        threads,
+                        ..Options::default()
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(error.to_string(), "block checksum mismatch");
+            }
+        }
+    }
+
+    #[test]
     fn tiny_and_empty_inputs() {
         assert_eq!(decode(&encode(b"", 2), 1).as_deref(), Some(&b""[..]));
         assert_eq!(decode(&encode(b"ab", 3), 3).as_deref(), Some(&b"ab"[..]));
@@ -527,6 +562,22 @@ mod tests {
             .unwrap_err();
             assert!(error.to_string().contains("MLCM"));
         }
+    }
+
+    #[test]
+    fn rejects_v1_before_reading_blocks() {
+        let mut header = encode(b"", 1);
+        assert_eq!(header[4], 2);
+        header[4] = 1;
+        let error = Layout::open(
+            &mut std::io::Cursor::new(header),
+            &mut std::io::sink(),
+            false,
+            &mut Options::default(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), "unsupported MLCM version");
     }
 
     #[test]
