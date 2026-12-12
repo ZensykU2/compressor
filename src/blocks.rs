@@ -279,6 +279,14 @@ pub fn process(
     compress: bool,
     mut options: Options,
 ) -> io::Result<()> {
+    // Library callers can construct options without going through the CLI parser.
+    if options.threads == 0 || (compress && !(1..=u32::MAX as usize).contains(&options.block_size))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid thread count or block size",
+        ));
+    }
     let mut layout = Layout::open(input, output, compress, &mut options)?;
     let workers = options
         .threads
@@ -395,6 +403,26 @@ mod tests {
         )
         .ok()?;
         Some(output)
+    }
+
+    #[test]
+    fn invalid_worker_and_block_counts_fail_before_writing() {
+        for (threads, block_size) in [(0, 1), (1, 0)] {
+            let mut output = Vec::new();
+            let error = process(
+                &mut std::io::Cursor::new(TEXT),
+                &mut output,
+                true,
+                Options {
+                    threads,
+                    block_size,
+                    ..Options::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(output.is_empty());
+        }
     }
 
     #[test]

@@ -1,18 +1,6 @@
-mod apm;
-mod arithmetic;
-mod blocks;
-mod checksum;
-mod cm;
-mod counter;
 mod entropy;
-mod hash_table;
-mod history_map;
-mod match_model;
-mod mixer;
-mod model;
-mod options;
-mod predictor;
 
+use compressor::Options;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -51,7 +39,7 @@ fn main() {
         "compress" | "decompress" => {
             let compress = args[1] == "compress";
             let (options, source, destination) =
-                options::Options::parse(&args[2..], compress).unwrap_or_else(|msg| fail(msg));
+                Options::parse(&args[2..], compress).unwrap_or_else(|msg| fail(msg));
             if let Err(error) = process_file(source, Path::new(destination), compress, options) {
                 fail(&error.to_string());
             }
@@ -69,13 +57,13 @@ fn process_file(
     source: &str,
     destination: &Path,
     compress: bool,
-    options: options::Options,
+    options: Options,
 ) -> io::Result<()> {
     let mut input = fs::File::open(source)?;
     let temporary = destination.with_file_name(format!(".mlcm-{}.tmp", process::id()));
     let mut output = fs::File::create_new(&temporary)?;
-    let result =
-        blocks::process(&mut input, &mut output, compress, options).and_then(|()| output.flush());
+    let result = compressor::process(&mut input, &mut output, compress, options)
+        .and_then(|()| output.flush());
     drop(output);
     drop(input);
     let result = result.and_then(|()| fs::rename(&temporary, destination));
@@ -107,7 +95,7 @@ mod tests {
             source.to_str().unwrap(),
             &destination,
             false,
-            options::Options::default(),
+            Options::default(),
         );
         assert!(result.is_err());
         assert_eq!(fs::read(&destination).unwrap(), b"keep me");
