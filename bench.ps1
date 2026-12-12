@@ -21,12 +21,17 @@ if ($Memory) {
     $memoryArgs = @("--memory", $Memory)
     $budget = $Memory
 }
-$build = @("rustc", "--release", "--locked", "--quiet")
+$build = @("build", "--release", "--locked", "--quiet")
 if ($Prefetch) { $build += @("--features", "prefetch") }
-# LLVM vectorizes the two mixer loops using the local CPU instruction set.
-if ($Native) { $build += @("--", "-Ctarget-cpu=native") }
-cargo @build
-if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
+# Apply the CPU setting to both the codec library and the CLI for this build.
+$oldFlags = $env:RUSTFLAGS
+try {
+    if ($Native) { $env:RUSTFLAGS = "$oldFlags -Ctarget-cpu=native".Trim() }
+    cargo @build
+    if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
+} finally {
+    if ($Native) { $env:RUSTFLAGS = $oldFlags }
+}
 $exe = (Resolve-Path -LiteralPath "./target/release/compressor.exe").Path
 
 function Measure-CodecRun([string[]]$Arguments) {
