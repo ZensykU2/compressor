@@ -13,6 +13,10 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid or damaged archive")
 }
 
+fn source_changed() -> io::Error {
+    io::Error::other("input file size changed during compression")
+}
+
 fn read_array<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     reader.read_exact(&mut bytes)?;
@@ -151,7 +155,14 @@ impl Block {
         }
         let offset = buffers.input.len();
         buffers.input.resize(self.input_size, 0);
-        input.read_exact(&mut buffers.input[offset..])?;
+        if let Err(error) = input.read_exact(&mut buffers.input[offset..]) {
+            if matches!(self.operation, Operation::Encode)
+                && error.kind() == io::ErrorKind::UnexpectedEof
+            {
+                return Err(source_changed());
+            }
+            return Err(error);
+        }
         Ok(buffers)
     }
 }
@@ -320,7 +331,11 @@ pub fn process(
             }
         }
         if input.read(&mut [0])? != 0 {
-            return Err(invalid());
+            return Err(if compress {
+                source_changed()
+            } else {
+                invalid()
+            });
         }
         Ok(())
     })
@@ -398,6 +413,39 @@ mod tests {
             operation: Operation::Encode,
         };
         assert!(block.memory(options.profile).unwrap() <= options.memory_budget(1));
+    }
+
+    #[test]
+    fn source_length_changes_have_a_compression_error() {
+        // Simulate a file growing or shrinking between measuring and reading.
+        struct ChangingInput {
+            bytes: std::io::Cursor<Vec<u8>>,
+            reported: u64,
+        }
+        impl Read for ChangingInput {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.bytes.read(buf)
+            }
+        }
+        impl Seek for ChangingInput {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                match pos {
+                    SeekFrom::End(0) => self.bytes.seek(SeekFrom::Start(self.reported)),
+                    _ => self.bytes.seek(pos),
+                }
+            }
+        }
+        for reported in [2, 4] {
+            let mut input = ChangingInput {
+                bytes: std::io::Cursor::new(b"abc".to_vec()),
+                reported,
+            };
+            let error = process(&mut input, &mut Vec::new(), true, Options::default()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "input file size changed during compression"
+            );
+        }
     }
 
     #[test]
