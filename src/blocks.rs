@@ -25,9 +25,17 @@ fn source_changed() -> io::Error {
     io::Error::other("input file size changed during compression")
 }
 
+fn archive_read_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        io::Error::new(io::ErrorKind::UnexpectedEof, "archive is truncated")
+    } else {
+        error
+    }
+}
+
 fn read_array<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
-    reader.read_exact(&mut bytes)?;
+    reader.read_exact(&mut bytes).map_err(archive_read_error)?;
     Ok(bytes)
 }
 
@@ -164,12 +172,13 @@ impl Block {
         let offset = buffers.input.len();
         buffers.input.resize(self.input_size, 0);
         if let Err(error) = input.read_exact(&mut buffers.input[offset..]) {
-            if matches!(self.operation, Operation::Encode)
-                && error.kind() == io::ErrorKind::UnexpectedEof
-            {
-                return Err(source_changed());
-            }
-            return Err(error);
+            return Err(match self.operation {
+                Operation::Decode { .. } => archive_read_error(error),
+                Operation::Encode if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    source_changed()
+                }
+                Operation::Encode => error,
+            });
         }
         Ok(buffers)
     }
@@ -587,6 +596,22 @@ mod tests {
             let mut bad = archive.clone();
             bad[offset] ^= 1;
             assert!(decode(&bad, 1).is_none(), "byte {offset}");
+        }
+    }
+
+    #[test]
+    fn every_incomplete_archive_prefix_reports_truncation() {
+        let archive = encode(&[b'A'; 19], 2);
+        for end in 0..archive.len() {
+            let error = process(
+                &mut std::io::Cursor::new(&archive[..end]),
+                &mut std::io::sink(),
+                false,
+                Options::default(),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "cut at {end}");
+            assert_eq!(error.to_string(), "archive is truncated", "cut at {end}");
         }
     }
 
