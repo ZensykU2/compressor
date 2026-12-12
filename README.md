@@ -106,7 +106,7 @@ have verified the restored file.
 ## Development
 
 Run `cargo test --locked` for the regression tests. See the
-[round-trip fuzzing guide](fuzz/README.md) for longer randomized checks.
+[decoder and round-trip fuzzing guide](fuzz/README.md) for longer randomized checks.
 
 ## License
 

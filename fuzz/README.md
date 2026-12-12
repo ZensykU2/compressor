@@ -1,18 +1,24 @@
-# Round-trip fuzzing
+# Codec fuzzing
 
-Run the following commands from the repository root. The separate Cargo
-workspace keeps libFuzzer out of the release binary.
+The two targets use the same codec as the CLI. The separate Cargo workspace
+keeps libFuzzer out of the release binary. Neither target writes decoded files.
+
+- `decode` passes the input directly to the decoder. A successful decode and
+  a regular error are both acceptable. A panic fails the run. Output goes to
+  a sink. The 64 MiB codec budget limits block allocations. The process also
+  needs memory for libFuzzer, the runtime and its input corpus.
+- `roundtrip` uses up to 4 KiB of original data and selects a profile and
+  one to three blocks. It checks that decoding restores the exact bytes and
+  that an incomplete prefix of the archive reports `UnexpectedEof`.
+
+Run from the repository root. On a system with Rust nightly and the default
+sanitizer available, run each target for three minutes.
 
 ```sh
 cargo install --locked cargo-fuzz
-cargo +nightly fuzz run roundtrip -- -runs=5000 -max_len=4096
+cargo +nightly fuzz run decode -- -max_total_time=180 -max_len=4096
+cargo +nightly fuzz run roundtrip -- -max_total_time=180 -max_len=4096
 ```
-
-The target uses the same codec as the CLI. Each input supplies up to 4 KiB
-of original data and selects a profile and one to three blocks. The target
-checks that decoding restores the exact bytes and that decoding an incomplete
-prefix of the resulting archive reports `UnexpectedEof`. It does not exercise
-arbitrary archive bytes or the CLI's file replacement logic.
 
 ## Windows x64 with MSVC
 
