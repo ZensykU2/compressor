@@ -66,24 +66,39 @@ fn size(value: &str) -> Option<usize> {
 }
 
 impl Options {
-    pub fn parse(mut args: &[String], compress: bool) -> Result<(Self, &str, &str), &'static str> {
+    pub fn parse(args: &[String], compress: bool) -> Result<(Self, &str, &str), &'static str> {
         let mut options = Self::default();
         let mut block_size = None;
-        while args.len() > 2 {
-            let (flag, value) = (&args[0], &args[1]);
-            match flag.as_str() {
+        let mut paths = Vec::with_capacity(2);
+        let mut args = args.iter().map(String::as_str);
+        let mut positional_only = false;
+        while let Some(flag) = args.next() {
+            if positional_only || !flag.starts_with('-') || flag == "-" {
+                if paths.len() == 2 {
+                    return Err("expected exactly two paths");
+                }
+                paths.push(flag);
+                continue;
+            }
+            if flag == "--" {
+                positional_only = true;
+                continue;
+            }
+            let mut value = || args.next().ok_or("missing option value");
+            match flag {
                 "-t" => {
-                    options.threads = value
+                    options.threads = value()?
                         .parse()
                         .ok()
                         .filter(|&n| n > 0)
                         .ok_or("expected -t N with N >= 1")?
                 }
                 "--memory" => {
-                    options.memory = size(value).ok_or("expected a memory budget such as 512M")?
+                    options.memory =
+                        size(value()?).ok_or("expected a memory budget such as 512M")?
                 }
                 "--profile" if compress => {
-                    options.profile = match value.as_str() {
+                    options.profile = match value()? {
                         "standard" => Profile::Standard,
                         "compact" => Profile::Compact,
                         "max" => Profile::Max,
@@ -92,21 +107,23 @@ impl Options {
                 }
                 "--block-size" if compress => {
                     block_size = Some(
-                        size(value)
+                        size(value()?)
                             .filter(|&n| u32::try_from(n).is_ok())
                             .ok_or("block size must be between 1 byte and 4 GiB minus one byte")?,
                     )
                 }
-                _ => return Err("unknown option or extra argument"),
+                "--block-size" | "--profile" => {
+                    return Err("this option only applies to compression");
+                }
+                _ => return Err("unknown option"),
             }
-            args = &args[2..];
         }
         // Compact should fit a 64 MiB budget even on a long stream.
         options.block_size = block_size.unwrap_or(match options.profile {
             Profile::Compact => 8 * MIB,
             Profile::Standard | Profile::Max => options.block_size,
         });
-        match args {
+        match paths.as_slice() {
             [input, output] => Ok((options, input, output)),
             _ => Err("expected input and output paths"),
         }
@@ -116,6 +133,27 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_can_precede_follow_or_separate_paths() {
+        for command in ["-t 4 in out", "in -t 4 out", "in out -t 4"] {
+            let args: Vec<_> = command.split_whitespace().map(String::from).collect();
+            let (options, input, output) = Options::parse(&args, false).unwrap();
+            assert_eq!((options.threads, input, output), (4, "in", "out"));
+        }
+        let paths = ["--", "-input", "-output"].map(String::from);
+        assert_eq!(Options::parse(&paths, true).unwrap().1, "-input");
+        for command in [
+            "in out -t",
+            "in out -x",
+            "in out extra",
+            "in -t 0 out",
+            "in out --profile max",
+        ] {
+            let args: Vec<_> = command.split_whitespace().map(String::from).collect();
+            assert!(Options::parse(&args, false).is_err());
+        }
+    }
 
     #[test]
     fn sizes_are_nonzero_and_checked() {
