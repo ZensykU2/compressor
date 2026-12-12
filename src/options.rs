@@ -36,7 +36,7 @@ impl Profile {
 pub struct Options {
     pub profile: Profile,
     pub threads: usize,
-    pub memory: usize,
+    pub memory: Option<usize>,
     pub block_size: usize,
 }
 
@@ -45,7 +45,7 @@ impl Default for Options {
         Self {
             profile: Profile::Standard,
             threads: 1,
-            memory: 512 * MIB,
+            memory: None,
             block_size: 64 * MIB,
         }
     }
@@ -66,6 +66,20 @@ fn size(value: &str) -> Option<usize> {
 }
 
 impl Options {
+    /// Scale only the shared budget. A single untrusted block must still fit
+    /// the single-worker limit unless the user explicitly raises it.
+    pub fn memory_budget(&self, workers: usize) -> usize {
+        self.memory.unwrap_or_else(|| {
+            // Enough for a full default block, including both buffers.
+            let per_worker = match self.profile {
+                Profile::Compact => 64 * MIB,
+                Profile::Standard => 256 * MIB,
+                Profile::Max => 384 * MIB,
+            };
+            (512 * MIB).max(per_worker.saturating_mul(workers))
+        })
+    }
+
     pub fn parse(args: &[String], compress: bool) -> Result<(Self, &str, &str), &'static str> {
         let mut options = Self::default();
         let mut block_size = None;
@@ -95,7 +109,7 @@ impl Options {
                 }
                 "--memory" => {
                     options.memory =
-                        size(value()?).ok_or("expected a memory budget such as 512M")?
+                        Some(size(value()?).ok_or("expected a memory budget such as 512M")?)
                 }
                 "--profile" if compress => {
                     options.profile = match value()? {
@@ -152,6 +166,22 @@ mod tests {
         ] {
             let args: Vec<_> = command.split_whitespace().map(String::from).collect();
             assert!(Options::parse(&args, false).is_err());
+        }
+    }
+
+    #[test]
+    fn budget_scales_with_available_workers_unless_explicit() {
+        let automatic = Options::default();
+        assert_eq!(automatic.memory_budget(1), 512 * MIB);
+        assert_eq!(automatic.memory_budget(8), 2048 * MIB);
+        assert_eq!(automatic.memory_budget(usize::MAX), usize::MAX);
+        for args in [
+            ["--memory", "512M", "-t", "8", "in", "out"],
+            ["in", "out", "-t", "8", "--memory", "512M"],
+        ] {
+            let args = args.map(String::from);
+            let (options, _, _) = Options::parse(&args, true).unwrap();
+            assert_eq!(options.memory_budget(8), 512 * MIB);
         }
     }
 

@@ -258,20 +258,40 @@ pub fn process(
         let mut pending = VecDeque::new();
         let mut idle = Vec::new();
         let mut recycled = Buffers::default();
-        let mut available = options.memory;
+        let mut available = options.memory_budget(workers);
+        let block_limit = options.memory_budget(1);
+        let mut warned_about_memory = false;
         let mut next = layout.next(input, options.block_size)?;
+        if options.threads > 1 && next.is_some() {
+            match layout {
+                Layout::Source { remaining: 0 } => eprintln!(
+                    "warning: input fits in one block, so only one thread can encode it. Use a smaller --block-size for parallelism (this can change compression)."
+                ),
+                Layout::Archive { remaining: 0 } => eprintln!(
+                    "warning: archive contains one block, so only one thread can decode it."
+                ),
+                _ => {}
+            }
+        }
         while next.is_some() || !pending.is_empty() {
             while pending.len() < workers
                 && let Some(block) = &next
             {
                 let cost = block.memory(options.profile)?;
-                if cost > options.memory {
+                if cost > block_limit {
                     return Err(io::Error::other(format!(
                         "block needs at least {} MiB; increase --memory or encode smaller blocks",
                         cost.div_ceil(MIB)
                     )));
                 }
                 if cost > available {
+                    if !warned_about_memory {
+                        eprintln!(
+                            "warning: memory budget limits parallelism to {} active block(s) at this point. Increase --memory to allow more.",
+                            pending.len()
+                        );
+                        warned_about_memory = true;
+                    }
                     break;
                 }
                 available -= cost;
@@ -287,6 +307,8 @@ pub fn process(
                 pending.push_back((cost, worker));
                 next = layout.next(input, options.block_size)?;
             }
+            // Frames have no sequence number. Their physical order determines
+            // the byte order after decoding, even when a later worker finishes first.
             if let Some((cost, worker)) = pending.pop_front() {
                 recycled = worker
                     .results
@@ -340,10 +362,33 @@ mod tests {
     }
 
     #[test]
+    fn automatic_budget_fits_requested_default_blocks() {
+        for (profile, size) in [
+            (Profile::Compact, 8),
+            (Profile::Standard, 64),
+            (Profile::Max, 64),
+        ] {
+            let options = Options {
+                profile,
+                threads: 8,
+                ..Options::default()
+            };
+            let block = Block {
+                original: size * MIB,
+                input_size: size * MIB,
+                operation: Operation::Encode,
+            };
+            let cost = block.memory(profile).unwrap();
+            assert!(cost <= options.memory_budget(1));
+            assert!(8 * cost <= options.memory_budget(8));
+        }
+    }
+
+    #[test]
     fn compact_stream_fits_a_small_budget() {
         let options = Options {
             profile: Profile::Compact,
-            memory: 64 * MIB,
+            memory: Some(64 * MIB),
             block_size: 8 * MIB,
             ..Options::default()
         };
@@ -352,14 +397,14 @@ mod tests {
             original: options.block_size,
             operation: Operation::Encode,
         };
-        assert!(block.memory(options.profile).unwrap() <= options.memory);
+        assert!(block.memory(options.profile).unwrap() <= options.memory_budget(1));
     }
 
     #[test]
     fn budgets_and_lengths_are_checked_before_allocating() {
         let mut input = std::io::Cursor::new(TEXT);
         let options = Options {
-            memory: 1,
+            memory: Some(1),
             ..Options::default()
         };
         assert!(process(&mut input, &mut Vec::new(), true, options).is_err());
@@ -398,7 +443,7 @@ mod tests {
                 profile,
                 threads: 3,
                 block_size: 2048,
-                memory: 40 * MIB,
+                memory: Some(40 * MIB),
             };
             process(
                 &mut std::io::Cursor::new(&bytes),

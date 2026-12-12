@@ -26,10 +26,16 @@ fn main() {
         eprintln!("Usage:");
         eprintln!("  compressor entropy <file>");
         eprintln!(
-            "  compressor compress [-t N] [--memory 512M] [--block-size SIZE] [--profile standard|compact|max] <input> <output>"
+            "  compressor compress [-t N] [--memory SIZE] [--block-size SIZE] [--profile standard|compact|max] <input> <output>"
         );
-        eprintln!("  Default block size is 64M (8M for compact). Sizes use binary K, M or G.");
-        eprintln!("  compressor decompress [-t N] [--memory 512M] <input> <output>");
+        eprintln!("  compressor decompress [-t N] [--memory SIZE] <input> <output>");
+        eprintln!(
+            "  Options may come before or after paths. Use -- before paths starting with '-'."
+        );
+        eprintln!("  Default blocks are 64M (8M for compact). Sizes use binary K, M or G.");
+        eprintln!(
+            "  Memory starts at 512M and scales with available workers unless --memory is set."
+        );
         process::exit(1);
     }
 

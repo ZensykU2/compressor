@@ -4,7 +4,7 @@ param(
     [string]$ProfileName = "standard",
     [ValidateRange(1, 65536)][int]$Threads = 1,
     [string]$BlockSize,
-    [string]$Memory = "512M",
+    [string]$Memory,
     [ValidateRange(1, 1000)][int]$Runs = 1,
     [switch]$Native,
     [switch]$Prefetch,
@@ -14,6 +14,12 @@ param(
 $ErrorActionPreference = "Stop"
 if (!$BlockSize) {
     $BlockSize = if ($ProfileName -eq "compact") { "8M" } else { "64M" }
+}
+$memoryArgs = @()
+$budget = "automatic"
+if ($Memory) {
+    $memoryArgs = @("--memory", $Memory)
+    $budget = $Memory
 }
 $build = @("rustc", "--release", "--locked", "--quiet")
 if ($Prefetch) { $build += @("--features", "prefetch") }
@@ -71,7 +77,7 @@ $archive = Join-Path $tmp "x.cmp"
 $decoded = Join-Path $tmp "x.out"
 $copy = Join-Path $tmp "x"
 try {
-    "Profile $ProfileName, native=$Native, prefetch=$Prefetch, $Threads thread(s), $BlockSize blocks, $Memory budget, $Runs measured run(s)"
+    "Profile $ProfileName, native=$Native, prefetch=$Prefetch, $Threads thread(s), $BlockSize blocks, $budget budget, $Runs measured run(s)"
     "| File | Original | Compressed | Enc s | Dec s | Enc CPU s | Dec CPU s | Enc peak MiB | Dec peak MiB | gzip -9 | xz -9 | zstd -19 |"
     "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     foreach ($file in Get-ChildItem -LiteralPath $Folder -File) {
@@ -83,9 +89,9 @@ try {
         # With repetitions, discard one warm-up pair.
         $first = if ($Runs -gt 1) { 0 } else { 1 }
         for ($i = $first; $i -le $Runs; $i++) {
-            $enc = Measure-CodecRun @("compress", "-t", $Threads, "--block-size", $BlockSize,
-                "--profile", $ProfileName, "--memory", $Memory, $file.FullName, $archive)
-            $dec = Measure-CodecRun @("decompress", "-t", $Threads, "--memory", $Memory, $archive, $decoded)
+            $enc = Measure-CodecRun (@("compress", "-t", $Threads, "--block-size", $BlockSize,
+                "--profile", $ProfileName, $file.FullName, $archive) + $memoryArgs)
+            $dec = Measure-CodecRun (@("decompress", "-t", $Threads, $archive, $decoded) + $memoryArgs)
             if ((Get-FileHash -LiteralPath $decoded).Hash -ne $hash) { throw "Roundtrip failed on $file" }
             $packedHash = (Get-FileHash -LiteralPath $archive).Hash
             if ($reference -and $packedHash -ne $reference) { throw "Archive changed between runs on $file" }
