@@ -64,3 +64,7 @@ authentication.
 For an MLCM v1 archive, decompress with a v1 build (for example, commit
 `2883272`) before compressing again with v2. Keep the original until you
 have verified the restored file.
+
+## License
+
+[MIT](LICENSE)
