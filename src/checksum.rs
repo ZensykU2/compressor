@@ -24,7 +24,12 @@ pub fn checksum(encoded: &[u8], original: &[u8]) -> u32 {
     !crc
 }
 
-#[test]
-fn standard_check_value() {
-    assert_eq!(checksum(b"1234", b"56789"), 0xcbf43926);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_check_value() {
+        assert_eq!(checksum(b"1234", b"56789"), 0xcbf43926);
+    }
 }

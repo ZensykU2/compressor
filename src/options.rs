@@ -113,27 +113,32 @@ impl Options {
     }
 }
 
-#[test]
-fn sizes_are_nonzero_and_checked() {
-    assert_eq!(size("16M"), Some(16 * MIB));
-    assert_eq!(size("1k"), Some(1024));
-    assert_eq!(size("0"), None);
-    assert_eq!(size(&format!("{}G", usize::MAX)), None);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn compact_default_and_explicit_block_size_are_order_independent() {
-    for (flags, mib) in [
-        ("--profile compact", 8),
-        ("--block-size 4M --profile compact", 4),
-        ("--profile max --block-size 16M", 16),
-        ("-t 4", 64),
-    ] {
-        let args: Vec<_> = format!("{flags} input output")
-            .split_whitespace()
-            .map(String::from)
-            .collect();
-        let (options, _, _) = Options::parse(&args, true).unwrap();
-        assert_eq!(options.block_size, mib * MIB);
+    #[test]
+    fn sizes_are_nonzero_and_checked() {
+        assert_eq!(size("16M"), Some(16 * MIB));
+        assert_eq!(size("1k"), Some(1024));
+        assert_eq!(size("0"), None);
+        assert_eq!(size(&format!("{}G", usize::MAX)), None);
+    }
+
+    #[test]
+    fn compact_default_and_explicit_block_size_are_order_independent() {
+        for (flags, mib) in [
+            ("--profile compact", 8),
+            ("--block-size 4M --profile compact", 4),
+            ("--profile max --block-size 16M", 16),
+            ("-t 4", 64),
+        ] {
+            let args: Vec<_> = format!("{flags} input output")
+                .split_whitespace()
+                .map(String::from)
+                .collect();
+            let (options, _, _) = Options::parse(&args, true).unwrap();
+            assert_eq!(options.block_size, mib * MIB);
+        }
     }
 }

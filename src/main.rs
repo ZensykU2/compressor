@@ -85,23 +85,28 @@ fn fail(message: &str) -> ! {
     process::exit(1);
 }
 
-#[test]
-fn failed_decode_preserves_the_previous_destination() {
-    let dir = std::env::temp_dir().join(format!("mlcm-test-{}", process::id()));
-    fs::create_dir(&dir).unwrap();
-    let source = dir.join("bad.cmp");
-    let destination = dir.join("existing");
-    fs::write(&source, b"MLCM").unwrap();
-    fs::write(&destination, b"keep me").unwrap();
-    let result = process_file(
-        source.to_str().unwrap(),
-        &destination,
-        false,
-        options::Options::default(),
-    );
-    assert!(result.is_err());
-    assert_eq!(fs::read(&destination).unwrap(), b"keep me");
-    fs::remove_file(source).unwrap();
-    fs::remove_file(destination).unwrap();
-    fs::remove_dir(dir).unwrap();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_decode_preserves_the_previous_destination() {
+        let dir = std::env::temp_dir().join(format!("mlcm-test-{}", process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("bad.cmp");
+        let destination = dir.join("existing");
+        fs::write(&source, b"MLCM").unwrap();
+        fs::write(&destination, b"keep me").unwrap();
+        let result = process_file(
+            source.to_str().unwrap(),
+            &destination,
+            false,
+            options::Options::default(),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"keep me");
+        fs::remove_file(source).unwrap();
+        fs::remove_file(destination).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }
