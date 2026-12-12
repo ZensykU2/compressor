@@ -22,13 +22,12 @@ fn read_array<const N: usize>(reader: &mut impl Read) -> io::Result<[u8; N]> {
 enum Layout {
     Source { remaining: u64 },
     Archive { remaining: u64 },
-    Legacy { directory: u64, end: u64 },
 }
 
 #[derive(Clone, Copy)]
 enum Operation {
     Encode,
-    Decode { prefix: [u8; 8], crc: Option<u32> },
+    Decode { prefix: [u8; 8], crc: u32 },
 }
 
 struct Block {
@@ -44,45 +43,34 @@ impl Layout {
         compress: bool,
         options: &mut Options,
     ) -> io::Result<Self> {
-        let size = input.seek(SeekFrom::End(0))?;
-        input.rewind()?;
         if compress {
+            let size = input.seek(SeekFrom::End(0))?;
+            input.rewind()?;
             output.write_all(MAGIC)?;
             output.write_all(&[VERSION, options.profile as u8])?;
             output.write_all(&size.to_le_bytes())?;
             return Ok(Self::Source { remaining: size });
         }
-        let magic = read_array(input)?;
-        if &magic == MAGIC {
-            let [version, id] = read_array(input)?;
-            if version != VERSION {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unsupported MLCM version",
-                ));
-            }
-            options.profile = Profile::from_id(id).ok_or_else(invalid)?;
-            let remaining = u64::from_le_bytes(read_array(input)?);
-            Ok(Self::Archive { remaining })
-        } else {
-            // 7c77d81: a u32 count followed by a directory of u64 sizes.
-            // Seek to each entry so even a large directory uses constant RAM.
-            options.profile = Profile::Standard;
-            let end = 4 + u64::from(u32::from_le_bytes(magic)) * 8;
-            if end > size {
-                return Err(invalid());
-            }
-            input.seek(SeekFrom::Start(end))?;
-            Ok(Self::Legacy { directory: 4, end })
+        if &read_array(input)? != MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing MLCM archive signature",
+            ));
         }
+        let [version, id] = read_array(input)?;
+        if version != VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported MLCM version",
+            ));
+        }
+        options.profile = Profile::from_id(id).ok_or_else(invalid)?;
+        let remaining = u64::from_le_bytes(read_array(input)?);
+        Ok(Self::Archive { remaining })
     }
 
-    fn next(
-        &mut self,
-        input: &mut (impl Read + Seek),
-        block_size: usize,
-    ) -> io::Result<Option<Block>> {
-        let (packed, crc) = match self {
+    fn next(&mut self, input: &mut impl Read, block_size: usize) -> io::Result<Option<Block>> {
+        let remaining = match self {
             Self::Source { remaining } => {
                 let len = (*remaining).min(block_size as u64);
                 *remaining -= len;
@@ -92,27 +80,13 @@ impl Layout {
                     operation: Operation::Encode,
                 }));
             }
-            Self::Archive { remaining } => {
-                if *remaining == 0 {
-                    return Ok(None);
-                }
-                (
-                    u64::from_le_bytes(read_array(input)?),
-                    Some(u32::from_le_bytes(read_array(input)?)),
-                )
-            }
-            Self::Legacy { directory, end } => {
-                if directory == end {
-                    return Ok(None);
-                }
-                let position = input.stream_position()?;
-                input.seek(SeekFrom::Start(*directory))?;
-                let size = u64::from_le_bytes(read_array(input)?);
-                *directory += 8;
-                input.seek(SeekFrom::Start(position))?;
-                (size, None)
-            }
+            Self::Archive { remaining } => remaining,
         };
+        if *remaining == 0 {
+            return Ok(None);
+        }
+        let packed = u64::from_le_bytes(read_array(input)?);
+        let crc = u32::from_le_bytes(read_array(input)?);
         let prefix = read_array(input)?;
         let length = u64::from_le_bytes(prefix);
         let raw = length & cm::RAW != 0;
@@ -120,14 +94,12 @@ impl Layout {
         if original == 0
             || original > u32::MAX as u64
             || packed < 8
-            || (raw && (crc.is_none() || packed != original + 8))
+            || (raw && packed != original + 8)
             || (!raw && (packed < 12 || packed > 32 * original + 12))
         {
             return Err(invalid());
         }
-        if let Self::Archive { remaining } = self {
-            *remaining = remaining.checked_sub(original).ok_or_else(invalid)?;
-        }
+        *remaining = remaining.checked_sub(original).ok_or_else(invalid)?;
         Ok(Some(Block {
             original: original as usize,
             input_size: usize::try_from(packed).map_err(|_| invalid())?,
@@ -226,7 +198,7 @@ fn transform(
         Operation::Decode { crc, .. } => {
             buffers.output =
                 cm::decode(&buffers.input, profile, buffers.output).ok_or_else(invalid)?;
-            if crc.is_some_and(|expected| checksum(&buffers.input, &buffers.output) != expected) {
+            if checksum(&buffers.input, &buffers.output) != crc {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "block checksum mismatch",
@@ -443,14 +415,17 @@ mod tests {
     }
 
     #[test]
-    fn legacy_two_block_archive() {
-        let mut archive = vec![2, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0];
-        let block = [
-            60, 0, 0, 0, 0, 0, 0, 0, 150, 148, 86, 121, 194, 81, 97, 111, 38, 148, 28, 231, 23,
-            136, 177, 107, 208, 75,
-        ];
-        archive.extend(block.repeat(2));
-        assert_eq!(decode(&archive, 1).unwrap(), b"abcabcabcXYZ".repeat(10));
+    fn only_mlcm_archives_are_accepted() {
+        for magic in [b"PK00", &[0; 4], &[1, 0, 0, 0]] {
+            let error = process(
+                &mut std::io::Cursor::new(magic),
+                &mut Vec::new(),
+                false,
+                Options::default(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("MLCM"));
+        }
     }
 
     #[test]
@@ -470,7 +445,7 @@ mod tests {
         let mut longer = compressed.clone();
         longer.push(0);
         assert_eq!(decode(&longer, 1), None); // extra byte at the end
-        assert_eq!(decode(&[0xFF; 4], 1), None); // claims 4 billion blocks
+        assert_eq!(decode(&[0xFF; 4], 1), None);
         assert_eq!(decode(&[1, 0], 1), None); // too short for the count
     }
 }
